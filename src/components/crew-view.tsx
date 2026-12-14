@@ -2,11 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Droplets, HeartPulse, Phone, Square, ThumbsUp, TriangleAlert, Volume2, Hand } from "lucide-react";
-import { tryBuildPlan } from "@/lib/heat";
 import { backend, backendConfigured } from "@/lib/backend";
 import { hourLabel, type Key } from "@/lib/i18n";
-import { crewSpeech, dateLabel } from "@/lib/message";
-import { parseSharedPlan, toPlanInput, type SharedPlan } from "@/lib/shared-plan";
+import { crewSpeech, dateLabel, emergencyText } from "@/lib/message";
+import { parseSharedPlan, sentPlanFor, type SharedPlan } from "@/lib/shared-plan";
+import { hourAt, todayAt } from "@/lib/weather";
 import { BAND_COLOR } from "./heat-dial";
 import { useLang } from "./lang";
 import { useSpeech } from "./share-panel";
@@ -28,10 +28,6 @@ const STATUS_UI: { id: Status; key: Key; cls: string; icon: React.ReactNode }[] 
   { id: "stopped", key: "st_stopped", cls: "bg-stop text-white", icon: <Hand aria-hidden /> },
 ];
 
-function localIsoDate(d: Date) {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-}
-
 export function CrewView({ code }: { code: string }) {
   const { lang, setLang, t } = useLang();
   const speech = useSpeech();
@@ -40,7 +36,7 @@ export function CrewView({ code }: { code: string }) {
   const [name, setName] = useState("");
   const [sending, setSending] = useState<Status | null>(null);
   const [note, setNote] = useState<{ kind: "ok" | "bad"; key: Key } | null>(null);
-  const [now, setNow] = useState<Date | null>(null);
+  const [now, setNow] = useState<number | null>(null);
 
   // the crew page opens in Hindi unless this phone already chose a language
   useEffect(() => {
@@ -51,8 +47,8 @@ export function CrewView({ code }: { code: string }) {
     } catch {
       /* ignore */
     }
-    setNow(new Date());
-    const timer = setInterval(() => setNow(new Date()), 60_000);
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, [setLang]);
 
@@ -91,7 +87,7 @@ export function CrewView({ code }: { code: string }) {
   }, [code, refreshCounts]);
 
   const shared = load.status === "ready" ? load.plan : null;
-  const plan = useMemo(() => (shared ? tryBuildPlan(toPlanInput(shared)) : null), [shared]);
+  const plan = useMemo(() => (shared ? sentPlanFor(shared) : null), [shared]);
 
   async function send(status: Status) {
     const clean = name.trim();
@@ -125,13 +121,17 @@ export function CrewView({ code }: { code: string }) {
     return (
       <div className="mx-auto max-w-md px-4 py-16 text-center" role="alert">
         <TriangleAlert className="mx-auto text-high" size={36} aria-hidden />
-        <p className="mt-3 text-lg font-semibold">{t(load.status === "error" ? "backendDown" : "crewNotFound")}</p>
+        <p className="mt-3 text-lg font-semibold">
+          {t(load.status === "error" ? "backendDown" : load.status === "ready" ? "crewPlanFailed" : "crewNotFound")}
+        </p>
+        {load.status === "ready" && <p className="mt-3 text-base">{emergencyText(lang, shared?.country_code)}</p>}
       </div>
     );
   }
 
-  const hourNow = now ? now.getHours() : null;
-  const isToday = now ? localIsoDate(now) === shared.plan_date : false;
+  // the site's clock and calendar, not the phone's: a worker's phone can be set to another time zone
+  const hourNow = now !== null ? hourAt(shared.weather, shared.lon, now) : null;
+  const isToday = now !== null ? todayAt(shared.weather, shared.lon, now) === shared.plan_date : false;
   // "Right now" advice is only shown on the day the plan was made for
   const cur = isToday && hourNow !== null ? plan.hours[hourNow] : null;
   const nowText = !cur
@@ -143,7 +143,15 @@ export function CrewView({ code }: { code: string }) {
       : cur.safeWorkMin >= 60
         ? t("crewNowFull")
         : t("crewNowWork", { w: cur.safeWorkMin, r: 60 - cur.safeWorkMin });
-  const speechInput = { lang, siteName: shared.site_name, placeName: shared.place_name, dateLabel: dateLabel(lang, shared.plan_date), plan };
+  const speechInput = {
+    lang,
+    siteName: shared.site_name,
+    placeName: shared.place_name,
+    dateLabel: dateLabel(lang, shared.plan_date),
+    plan,
+    countryCode: shared.country_code,
+  };
+  const india = shared.country_code === "IN";
 
   return (
     <div className="mx-auto flex max-w-md flex-col gap-4 px-4 py-5">
@@ -260,9 +268,15 @@ export function CrewView({ code }: { code: string }) {
       <section className="flex flex-col gap-2 rounded-3xl bg-shade-soft p-4 text-base">
         <p className="flex gap-2 font-semibold"><Droplets className="mt-0.5 shrink-0 text-shade" aria-hidden /> {t("crewDrink")}</p>
         <p className="flex gap-2 font-semibold"><TriangleAlert className="mt-0.5 shrink-0 text-high" aria-hidden /> {t("crewSigns")}</p>
-        <a href="tel:108" className="mt-1 inline-flex items-center justify-center gap-2 rounded-2xl bg-stop px-4 py-3 text-lg font-bold text-white">
-          <Phone aria-hidden /> {t("emergency")}
-        </a>
+        {india ? (
+          <a href="tel:108" className="mt-1 inline-flex items-center justify-center gap-2 rounded-2xl bg-stop px-4 py-3 text-lg font-bold text-white" data-testid="emergency">
+            <Phone aria-hidden /> {emergencyText(lang, shared.country_code)}
+          </a>
+        ) : (
+          <p className="mt-1 flex items-center justify-center gap-2 rounded-2xl bg-stop px-4 py-3 text-lg font-bold text-white" data-testid="emergency">
+            <Phone aria-hidden /> {emergencyText(lang, shared.country_code)}
+          </p>
+        )}
       </section>
     </div>
   );

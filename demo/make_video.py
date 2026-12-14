@@ -153,7 +153,7 @@ SCENES = [
      "The same seven hours of work, with none of it over the limit. Every hour gets its own work and rest minutes."),
     ("inputs", s_inputs,
      "And it stays honest. Heavier work on the same day does not fit, so it says: bring sixteen workers, not twelve. "
-     "On a humid day in Kolkata only the evening is safe: twenty-one workers, or split the job."),
+     "On a humid day in Kolkata, the evening and one early hour are all there is: eighteen workers, or split the job."),
     ("live", s_live,
      "For real use, search any town and get a live forecast for today, tomorrow and the day after."),
     ("share", s_share,

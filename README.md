@@ -2,7 +2,7 @@
 
 **The same day's work, moved into the shade of the clock.**
 
-On 29 May 2024, New Delhi's afternoon reached 45.7 °C. For a road crew doing moderate work on the usual 9-to-5 shift, 6 hours 30 minutes of that day were above the occupational heat limit, for every worker. Chhaanv ("shade" in Hindi) turns the hourly forecast into a plan the supervisor can act on: work 5 to 8 am, stop, come back 4 to 9 pm, with work and rest minutes for every hour. That split holds the whole 7-hour job inside the limit. One tap sends it to the crew on WhatsApp in Hindi. Workers open a link, hear the plan read aloud, and tap one big button to say how they feel.
+On 29 May 2024, New Delhi's afternoon reached 45.7 °C. For a road crew doing moderate work on the usual 9-to-5 shift, 6 hours 18 minutes of that day were above the occupational heat limit, for every worker. Chhaanv ("shade" in Hindi) turns the hourly forecast into a plan the supervisor can act on: work 5 to 8 am, stop, come back 4 to 9 pm, with work and rest minutes for every hour. That split holds the whole 7-hour job inside the limit. One tap sends it to the crew on WhatsApp in Hindi. Workers open a link, hear the plan read aloud, and tap one big button to say how they feel.
 
 Built for the AWS **Amplify Your Ideas** competition, category **#social-good** (climate resilience, health).
 
@@ -21,10 +21,10 @@ India's national heat-wave guidelines tell employers to "schedule strenuous jobs
 ## What it does
 
 1. **Plan.** Pick a town (live forecast for today, tomorrow or the day after) or replay one of four real 2024 heat-wave days. Say what kind of work, how many workers, how many hours of work you need and when you usually work.
-2. **See the day.** A 24-hour heat clock shows each hour as normal work, short rests, long rests or stop, with the estimated WBGT, globe and wet-bulb temperatures behind it. The planner picks the shortest day on site that delivers the work using only safe hours: one block, or two with a long break, and a third only when two cannot deliver it.
-3. **Hear the truth.** If the day cannot hold the job, it says so and turns it into a decision: on the humid Kolkata day of 30 April 2024 the answer is "bring 21 workers instead of 12, put up shade, widen the hours, or split the job".
+2. **See the day.** A 24-hour heat clock shows each hour as normal work, short rests, long rests or stop, with the estimated WBGT, globe and wet-bulb temperatures behind it. The planner picks the shortest day on site that delivers the work using only safe hours: one block of at least two hours, or two with a long break. Only when that cannot deliver the job does it add one-hour blocks and a third block.
+3. **Hear the truth.** If the day cannot hold the job, it says so and turns it into a decision: on the humid Kolkata day of 30 April 2024 the evening and one early-morning hour are all there is, and the answer is "bring 18 workers instead of 12, put up shade, widen the hours, or split the job".
 4. **Send it.** A WhatsApp-ready message in Hindi or English, with a read-aloud button for workers who do not read.
-5. **Stay in touch.** Save the plan to get a crew link and QR code. Workers need no account: they open the link and tap *I am fine*, *Need water*, *Feeling unwell* or *I stopped work*. The supervisor's dashboard shows an alert within seconds.
+5. **Stay in touch.** Save the plan to get a crew link and QR code. Workers need no account: they open the link, see the timings and the advice for the current hour by the site's clock, and tap *I am fine*, *Need water*, *Feeling unwell* or *I stopped work*. The supervisor's dashboard shows an alert within seconds while it is open (within a minute when they are away or in another tab), with a sound and a browser notification if they turn them on. The crew page shows the plan exactly as it was sent, and India's emergency numbers only for sites in India.
 6. **Count what matters.** Every saved plan records the worker-hours of the usual shift that were above the limit. The impact page shows the running total for plans made for real days (not replays), live from the database.
 
 ## How the plan is worked out
@@ -36,7 +36,8 @@ India's national heat-wave guidelines tell employers to "schedule strenuous jobs
 | Limit | `REL = 56.7 − 11.5·log10(M)` for acclimatised workers, `RAL = 59.9 − 14.1·log10(M)` for new ones; `M` in watts; WBGT and `M` as one-hour averages | NIOSH (2016); the same curves as the ACGIH TLV and action limit |
 | Work rates | Rest 115 W, light 180, moderate 300, heavy 415, very heavy 520, for a 70 kg worker | ACGIH work categories |
 | Work minutes per hour | The most minutes for which the time-weighted average of the work rate and the resting rate stays under the limit at that hour's WBGT, rounded down to 5. Under 15 minutes means stop | Time-weighted average as the limits define it |
-| Plan | Exhaustive search over schedules of one or two work blocks (a third only if two cannot deliver the job) inside the allowed hours, using only hours with at least 30 safe work minutes; shortest day on site wins | This project |
+| Plan | Exhaustive search over schedules of one or two work blocks of at least two hours inside the allowed hours, using only hours with at least 30 safe work minutes; shortest day on site wins. One-hour blocks and a third block only when that cannot deliver the job | This project |
+| Time over the limit | Minutes of a fully worked hour beyond the limit, counted without the rounding used for scheduling | This project |
 
 `src/lib/liljegren.ts` is a TypeScript translation of the original C program (WBGT, Version 1.1, Argonne National Laboratory). `src/lib/heat.ts` feeds it hourly forecast data and does the rest. Neither has dependencies.
 
@@ -48,7 +49,7 @@ India's national heat-wave guidelines tell employers to "schedule strenuous jobs
 - **Feeding hourly data to a model built for minute readings** is this project's own step, and it is stated in the code: an hour uses the mean of the readings at its two ends, the forecast's mean radiation for that hour, and the sun's position at six instants in the hour. For midday hours the result is within 0.15 °C of the model run at the middle of the hour.
 - **The forecast's own wet-bulb temperature** is not used by the model, which computes its own. On all four replay days the two stay within 2 °C of each other, which checks the humidity handling.
 
-Run `npm test` to see all of this pass (96 unit tests).
+Run `npm test` to see all of this pass (106 unit tests).
 
 ## Limits, stated plainly
 
@@ -57,9 +58,9 @@ Run `npm test` to see all of this pass (96 unit tests).
 - Around sunrise and sunset the model tends to overrate a low sun. That errs on the cautious side.
 - Wind at 10 m is brought down to 2 m with the model's own stability classes, assuming a built-up site and a stable atmosphere at night.
 - The limits are for healthy, hydrated adults in ordinary single-layer work clothes. Age, illness, medicines, pregnancy and protective clothing lower a person's limit, and the app does not adjust for them. In a 2025 laboratory study, staying within the alert limit kept average core temperature at or below 38 °C in 93% of trials with young healthy adults (Hess et al., 2025); older or unwell workers were not studied. The supervisor decides.
-- The impact number counts risk that was flagged in the usual shift. The app cannot verify that a crew followed the plan, and the figures come from the supervisor's browser: the database range-checks and caps them but does not recompute them.
-- `/api/weather` and `/api/places` are unauthenticated proxies to Open-Meteo with strict parameter checks, caching and a per-caller rate limit. The rate limit lives in the memory of one server instance, so it is a best-effort throttle.
-- Check-ins are deleted after 30 days. Plans stay until their owner deletes them.
+- The impact number counts risk that was flagged in the usual shift. The app cannot verify that a crew followed the plan, and the figures come from the supervisor's browser: the database range-checks and caps them (40 plans a day per account; a crew planned more than once counts once) but does not recompute them, and sign-up needs no email check, so they can be inflated.
+- `/api/weather` and `/api/places` are unauthenticated proxies to Open-Meteo with strict parameter checks and their own cache (30 minutes for forecasts, a day for place names). Only requests that have to reach Open-Meteo are rate-limited, per caller and per server instance; cached answers are always served. The limits live in the memory of one instance and the caller is identified by `x-forwarded-for`, so a determined script can still use up an instance's allowance for places that are not cached yet.
+- Check-ins older than 30 days are deleted at the next check-in (the backend has no scheduled jobs). Plans stay until their owner deletes them or the owner's account is deleted.
 
 ## Architecture
 
@@ -70,15 +71,16 @@ Browser (Next.js 16, React 19, Tailwind 4, Motion)
  └─ @aws-amplifygen3/backend-client-js
       ├─ /auth  ...................... email + password sign-in for supervisors (managed Better Auth)
       └─ /rest  ...................... Data API over managed Postgres
-            plans      owner-only rows (row level security), 40 new plans a day per owner at most
+            plans      owner-only rows (row level security), 40 new plans a day per owner at most; deleted with the owner
             checkins   readable only by the plan's owner; nobody writes it directly
-            rpc get_shared_plan(code)        the crew page, by unguessable code
-            rpc submit_checkin(code, …)      validated, rate-limited, no account; also runs retention
+            recent_alerts  view: the latest unwell/stopped check-in per worker, last 2 hours, owner only
+            rpc get_shared_plan(code)        the crew page, by unguessable code, with the plan as it was sent
+            rpc submit_checkin(code, …)      validated, de-duplicated, capped (urgent alerts almost never refused), no account; also runs retention
             rpc crew_status(code)            counts only, names stay private
             rpc impact_totals()              sums only
 ```
 
-One `amplify.jsonc`, two SQL migrations, no other AWS services. Everything fits the Amplify **Basic plan: USD 0 per month**.
+One `amplify.jsonc`, three SQL migrations, no other AWS services. Everything fits the Amplify **Basic plan: USD 0 per month**.
 
 ## Run it locally
 
@@ -98,12 +100,12 @@ On Windows with Docker inside WSL instead of Docker Desktop, see `scripts/wsl-ba
 ### Tests
 
 ```bash
-npm test            # 96 unit tests: the WBGT model against OSHA's calculator, the limits, the planner, the rate limiter
-npm run test:e2e    # 20 browser and Data API tests against the running local stack (Playwright)
+npm test            # 106 unit tests: the WBGT model against OSHA's calculator, the limits, the planner, the plan snapshot, the site clock, the rate limiter
+npm run test:e2e    # 21 browser and Data API tests against the running local stack (Playwright)
 npm run lint && npm run typecheck
 ```
 
-The browser tests sign up four throwaway users on the local stack and print their emails; delete them with `aws amplifygen3 local backend user delete --email <email> --yes`.
+The browser tests sign up five throwaway users on the local stack and print their emails; delete them with `aws amplifygen3 local backend user delete --email <email> --yes`.
 
 ## Deploy
 

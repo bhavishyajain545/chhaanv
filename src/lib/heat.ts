@@ -85,8 +85,10 @@ export interface HourPlan {
   tnwb: number;
   /** minutes of safe work in this hour (0-60, steps of 5; under 15 is given as 0 = stop) */
   safeWorkMin: number;
-  /** the same before the "under 15 minutes means stop" rule, used to count time over the limit */
+  /** the same before the "under 15 minutes means stop" rule */
   limitMin: number;
+  /** minutes of a fully worked hour that are over the limit, unrounded (0-60); used to count time over the limit */
+  overMin: number;
   band: Band;
   /** part of the recommended plan */
   scheduled: boolean;
@@ -131,6 +133,11 @@ const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n
 
 /** Pressure assumed when the weather day carries none, hPa. */
 export const DEFAULT_PRESSURE = 1005;
+/** Physical caps on the inputs: 10 m wind in m/s, solar radiation in W/m2. */
+export const MAX_WIND_10M = 70;
+export const MAX_SOLAR = 1400;
+/** Identifies the heat model in a saved plan's snapshot. */
+export const MODEL_VERSION = "liljegren2008-hourly-1";
 
 /** The UTC offset to use for a weather day: its own, or the nearest half hour of solar time for the longitude. */
 export function utcOffsetSeconds(w: WeatherDay, lon: number): number {
@@ -184,9 +191,10 @@ export function estimateHour(w: WeatherDay, h: number, place: Place, inShade: bo
   const mean = (a: number[]) => 0.5 * (a[h] + a[n]);
   const tair = clamp(mean(w.t), -60, 60);
   const rh = clamp(mean(w.rh), 1, 100);
-  const wind10 = Math.max(0, mean(w.ws)) / 3.6;
+  // physical caps: no forecast wind above 70 m/s (252 km/h), no radiation above 1400 W/m2
+  const wind10 = clamp(mean(w.ws) / 3.6, 0, MAX_WIND_10M);
   const pres = w.p ? clamp(mean(w.p), 300, 1100) : DEFAULT_PRESSURE;
-  const solarMean = Math.max(0, w.sr[n]);
+  let solarMean = clamp(w.sr[n], 0, MAX_SOLAR);
 
   const [year, month, day] = place.date.split("-").map(Number);
   const startUtc = Date.UTC(year, month - 1, day, h) - utcOffsetSeconds(w, place.lon) * 1000;
@@ -205,6 +213,7 @@ export function estimateHour(w: WeatherDay, h: number, place: Place, inShade: bo
     }
   }
   const cza = sunlit > 0 ? czaSunlit / sunlit : 0;
+  if (sunlit === 0) solarMean = 0; // no sunshine while the sun is below the horizon, whatever the data says
   const toa = distance > 0 ? (SOLAR_CONST * czaAll) / (distance * distance) : 0;
   const split = directFraction(solarMean, toa);
 
@@ -247,14 +256,18 @@ export function safeWorkMinutes(wbgt: number, workload: Workload, acclimatised: 
   return minutes < 15 ? 0 : minutes;
 }
 
-/** Work minutes per hour within the limit, rounded down to 5, without the "under 15 means stop" rule. */
-export function limitMinutes(wbgt: number, workload: Workload, acclimatised: boolean): number {
+/** Work minutes per hour within the limit, unrounded (0-60). */
+export function exactLimitMinutes(wbgt: number, workload: Workload, acclimatised: boolean): number {
   if (!Number.isFinite(wbgt)) return 0;
   const mWork = METABOLIC_W[workload];
   const mRest = METABOLIC_W.rest;
   const allowed = allowedMetabolic(wbgt, acclimatised);
-  const fraction = clamp((allowed - mRest) / (mWork - mRest), 0, 1);
-  return Math.floor((fraction * 60 + 1e-9) / 5) * 5;
+  return clamp((allowed - mRest) / (mWork - mRest), 0, 1) * 60;
+}
+
+/** Work minutes per hour within the limit, rounded down to 5, without the "under 15 means stop" rule. */
+export function limitMinutes(wbgt: number, workload: Workload, acclimatised: boolean): number {
+  return Math.floor((exactLimitMinutes(wbgt, workload, acclimatised) + 1e-9) / 5) * 5;
 }
 
 export function bandFor(safeWorkMin: number): Band {
@@ -266,9 +279,13 @@ export function bandFor(safeWorkMin: number): Band {
 
 /** Minimum minutes of work in an hour for it to be worth keeping people on site. */
 export const MIN_SCHEDULABLE_MIN = 30;
-/** A block shorter than this is not worth travelling for; 1-hour blocks are used only when nothing longer exists. */
+/**
+ * A block shorter than this is not worth the trip to site, so plans that deliver the job are built from
+ * blocks of at least two hours. One-hour blocks, and a third block, are added only when the job cannot
+ * be delivered without them.
+ */
 const MIN_BLOCK_HOURS = 2;
-/** Most work blocks in a day. A third block is used only when two cannot deliver the job. */
+/** Most work blocks in a day. */
 export const MAX_BLOCKS = 3;
 
 const series = (a: unknown): a is number[] => Array.isArray(a) && a.length === 24 && a.every((v) => typeof v === "number" && Number.isFinite(v));
@@ -319,7 +336,8 @@ export function buildPlan(input: PlanInput): Plan {
     const e = estimateHour(input.weather, h, place, input.inShade);
     if (!Number.isFinite(e.wbgt)) throw new Error("Heat stress could not be estimated from this weather");
     const wbgt = round1(e.wbgt);
-    const limitMin = limitMinutes(wbgt, input.workload, input.acclimatised);
+    const exact = exactLimitMinutes(wbgt, input.workload, input.acclimatised);
+    const limitMin = Math.floor((exact + 1e-9) / 5) * 5;
     const safeWorkMin = limitMin < 15 ? 0 : limitMin;
     hours.push({
       hour: h,
@@ -328,6 +346,7 @@ export function buildPlan(input: PlanInput): Plan {
       tnwb: round1(e.tnwb),
       safeWorkMin,
       limitMin,
+      overMin: 60 - exact,
       band: bandFor(safeWorkMin),
       scheduled: false,
       usual: h >= usualStart && h < usualEnd,
@@ -356,8 +375,8 @@ export function buildPlan(input: PlanInput): Plan {
     }
     return out;
   };
-  let singles = runsOfAtLeast(MIN_BLOCK_HOURS);
-  if (singles.length === 0) singles = runsOfAtLeast(1); // a short window or isolated safe hours
+  const longRuns = runsOfAtLeast(MIN_BLOCK_HOURS);
+  const allRuns = runsOfAtLeast(1);
   const score = (blocks: Block[]): Candidate => {
     let productive = 0;
     let onSite = 0;
@@ -370,23 +389,25 @@ export function buildPlan(input: PlanInput): Plan {
     return { blocks, productive, onSite, heat: onSite ? heat / onSite : 0 };
   };
 
-  // Every schedule of up to `count` blocks, with a real break of at least one hour between blocks.
+  // Every schedule of up to `count` blocks from `runs`, with a real break of at least one hour between blocks.
   let best: Candidate | null = null;
-  const search = (count: number, chosen: Block[], from: number) => {
+  const search = (runs: Block[], count: number, chosen: Block[], from: number) => {
     if (chosen.length > 0) {
       const c = score(chosen);
       if (better(c, best, target)) best = c;
     }
     if (chosen.length === count) return;
-    for (let i = from; i < singles.length; i++) {
-      const b = singles[i];
+    for (let i = from; i < runs.length; i++) {
+      const b = runs[i];
       if (chosen.length > 0 && b.start <= chosen[chosen.length - 1].end) continue;
-      search(count, [...chosen, b], i + 1);
+      search(runs, count, [...chosen, b], i + 1);
     }
   };
-  search(2, [], 0);
-  // A third block only when one or two cannot deliver the job: every extra block is another trip to site.
-  if (MAX_BLOCKS > 2 && !(best && (best as Candidate).productive >= target)) search(MAX_BLOCKS, [], 0);
+  const meets = () => best !== null && (best as Candidate).productive >= target;
+  // 1. one or two blocks of at least two hours
+  search(longRuns, 2, [], 0);
+  // 2. only when that cannot deliver the job: one-hour blocks too, and up to three blocks
+  if (!meets()) search(allRuns, MAX_BLOCKS, [], 0);
   const chosenPlan = best as Candidate | null;
 
   const blocks = chosenPlan ? chosenPlan.blocks : [];
@@ -394,12 +415,13 @@ export function buildPlan(input: PlanInput): Plan {
   const productiveMin = chosenPlan ? chosenPlan.productive : 0;
   const onSiteHours = chosenPlan ? chosenPlan.onSite : 0;
 
-  let usualUnsafeMin = 0;
+  let usualOver = 0;
   let usualSafeMin = 0;
   for (let h = usualStart; h < usualEnd; h++) {
-    usualUnsafeMin += 60 - hours[h].limitMin;
+    usualOver += hours[h].overMin;
     usualSafeMin += hours[h].safeWorkMin;
   }
+  const usualUnsafeMin = Math.round(usualOver);
   const usualClaimedMin = (usualEnd - usualStart) * 60;
 
   let peakHour = 0;
@@ -420,7 +442,7 @@ export function buildPlan(input: PlanInput): Plan {
     usualUnsafeMin,
     usualClaimedMin,
     usualSafeMin,
-    usualUnsafeWorkerHours: round1((usualUnsafeMin * crew) / 60),
+    usualUnsafeWorkerHours: round1((usualOver * crew) / 60),
     waterLitres: Math.ceil(litresPerWorker * crew),
     crewNeeded: productiveMin >= target || productiveMin === 0 ? crew : Math.ceil((crew * target) / productiveMin),
   };
@@ -433,4 +455,68 @@ export function tryBuildPlan(input: PlanInput): Plan | null {
   } catch {
     return null;
   }
+}
+
+/** What the crew page needs of a plan: the blocks and the safe minutes of each hour. */
+export interface SentHour {
+  hour: number;
+  safeWorkMin: number;
+  band: Band;
+  scheduled: boolean;
+}
+
+export interface SentPlan {
+  blocks: Block[];
+  hours: SentHour[];
+  peakHour: number;
+  productiveMin: number;
+}
+
+/** The plan as the supervisor saw and sent it, stored with the saved plan (`plans.plan_snapshot`). */
+export interface PlanSnapshot {
+  v: 1;
+  model: string;
+  blocks: [number, number][];
+  safe: number[];
+  peak: number;
+}
+
+export function toSnapshot(plan: Plan): PlanSnapshot {
+  return {
+    v: 1,
+    model: MODEL_VERSION,
+    blocks: plan.blocks.map((b) => [b.start, b.end]),
+    safe: plan.hours.map((h) => h.safeWorkMin),
+    peak: plan.peakHour,
+  };
+}
+
+/** Rebuild the sent plan from a stored snapshot; null if the snapshot is not one this app could have written. */
+export function planFromSnapshot(raw: unknown): SentPlan | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const int = (v: unknown, lo: number, hi: number) => typeof v === "number" && Number.isInteger(v) && v >= lo && v <= hi;
+  if (r.v !== 1 || !Array.isArray(r.blocks) || !Array.isArray(r.safe) || r.safe.length !== 24 || !int(r.peak, 0, 23)) return null;
+  if (r.blocks.length > MAX_BLOCKS) return null;
+  if (!r.safe.every((m) => int(m, 0, 60) && (m as number) % 5 === 0 && ((m as number) === 0 || (m as number) >= 15))) return null;
+  const blocks: Block[] = [];
+  let prevEnd = -1;
+  for (const b of r.blocks) {
+    if (!Array.isArray(b) || b.length !== 2 || !int(b[0], 0, 23) || !int(b[1], 1, 24)) return null;
+    const [start, end] = b as [number, number];
+    if (end <= start || start <= prevEnd) return null;
+    blocks.push({ start, end });
+    prevEnd = end;
+  }
+  const safe = r.safe as number[];
+  const hours: SentHour[] = safe.map((m, hour) => ({
+    hour,
+    safeWorkMin: m,
+    band: bandFor(m),
+    scheduled: blocks.some((b) => hour >= b.start && hour < b.end),
+  }));
+  // a scheduled hour always has at least 15 minutes of work: anything else was not written by this app
+  if (hours.some((h) => h.scheduled && h.safeWorkMin === 0)) return null;
+  const productiveMin = hours.filter((h) => h.scheduled).reduce((sum, h) => sum + h.safeWorkMin, 0);
+  return { blocks, hours, peakHour: r.peak as number, productiveMin };
 }

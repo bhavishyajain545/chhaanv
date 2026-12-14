@@ -1,4 +1,4 @@
-import type { WeatherDay } from "./heat";
+import { utcOffsetSeconds, type WeatherDay } from "./heat";
 import delhi from "@/data/replay/delhi.json";
 import ahmedabad from "@/data/replay/ahmedabad.json";
 import kolkata from "@/data/replay/kolkata.json";
@@ -9,6 +9,8 @@ export interface Place {
   region: string;
   lat: number;
   lon: number;
+  /** ISO 3166-1 alpha-2, e.g. "IN"; decides the emergency number the crew sees */
+  countryCode?: string;
 }
 
 export interface ForecastDay {
@@ -40,7 +42,11 @@ export function splitDays(hourly: OpenMeteoHourly, utcOffsetSeconds?: number): F
   if (!hourly || !Array.isArray(hourly.time)) return out;
   for (let i = 0; i + 24 <= hourly.time.length; i += 24) {
     const date = String(hourly.time[i]).slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !String(hourly.time[i]).endsWith("T00:00")) continue;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+    // every slot must be the hour it claims to be: a day with a clock change (23 or 25 hours) is dropped
+    let aligned = true;
+    for (let h = 0; h < 24; h++) if (hourly.time[i + h] !== `${date}T${String(h).padStart(2, "0")}:00`) aligned = false;
+    if (!aligned) continue;
     const take = (a: (number | null)[] | undefined) => (a ?? []).slice(i, i + 24).map(num);
     const t = take(hourly.temperature_2m);
     const rh = take(hourly.relative_humidity_2m);
@@ -59,6 +65,22 @@ export function splitDays(hourly: OpenMeteoHourly, utcOffsetSeconds?: number): F
   return out;
 }
 
+/** Today's date at a place, YYYY-MM-DD, from its UTC offset (or, without one, its longitude). */
+export function todayAt(weather: WeatherDay, lon: number, now: number = Date.now()): string {
+  return new Date(now + utcOffsetSeconds(weather, lon) * 1000).toISOString().slice(0, 10);
+}
+
+/** Whole days from the place's today to `date`: 0 today, 1 tomorrow, -1 yesterday. */
+export function dayOffset(date: string, weather: WeatherDay, lon: number, now: number = Date.now()): number {
+  const day = (iso: string) => Math.round(Date.parse(`${iso}T00:00:00Z`) / 86_400_000);
+  return day(date) - day(todayAt(weather, lon, now));
+}
+
+/** The hour of the day (0-23) at a place right now. */
+export function hourAt(weather: WeatherDay, lon: number, now: number = Date.now()): number {
+  return new Date(now + utcOffsetSeconds(weather, lon) * 1000).getUTCHours();
+}
+
 export interface Replay {
   id: string;
   place: Place;
@@ -73,28 +95,28 @@ const replayDay = (d: { hourly: OpenMeteoHourly; utc_offset_seconds: number }) =
 export const REPLAYS: Replay[] = [
   {
     id: "delhi-2024",
-    place: { name: "New Delhi", region: "Delhi, India", lat: 28.61, lon: 77.21 },
+    place: { name: "New Delhi", region: "Delhi, India", lat: 28.61, lon: 77.21, countryCode: "IN" },
     date: replayDay(delhi).date,
     note: { en: "Peak of the 2024 heat wave", hi: "2024 की लू का सबसे गर्म दिन" },
     weather: replayDay(delhi).weather,
   },
   {
     id: "ahmedabad-2024",
-    place: { name: "Ahmedabad", region: "Gujarat, India", lat: 23.03, lon: 72.58 },
+    place: { name: "Ahmedabad", region: "Gujarat, India", lat: 23.03, lon: 72.58, countryCode: "IN" },
     date: replayDay(ahmedabad).date,
     note: { en: "Dry heat, 46 °C afternoon", hi: "सूखी गर्मी, दोपहर 46 °C" },
     weather: replayDay(ahmedabad).weather,
   },
   {
     id: "kolkata-2024",
-    place: { name: "Kolkata", region: "West Bengal, India", lat: 22.57, lon: 88.36 },
+    place: { name: "Kolkata", region: "West Bengal, India", lat: 22.57, lon: 88.36, countryCode: "IN" },
     date: replayDay(kolkata).date,
     note: { en: "Hottest April day in decades", hi: "दशकों का सबसे गर्म अप्रैल" },
     weather: replayDay(kolkata).weather,
   },
   {
     id: "chennai-2024",
-    place: { name: "Chennai", region: "Tamil Nadu, India", lat: 13.08, lon: 80.27 },
+    place: { name: "Chennai", region: "Tamil Nadu, India", lat: 13.08, lon: 80.27, countryCode: "IN" },
     date: replayDay(chennai).date,
     note: { en: "Humid coast: nights stay dangerous", hi: "उमस वाला तट: रात भी ख़तरनाक" },
     weather: replayDay(chennai).weather,

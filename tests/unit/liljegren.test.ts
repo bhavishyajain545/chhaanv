@@ -110,7 +110,7 @@ describe("Liljegren WBGT model, checked against the OSHA calculator", () => {
 
   it("gives a finite answer across the whole range the app can meet, even where the original iteration fails", () => {
     let worst = 0;
-    for (const tair of [5, 15, 25, 35, 45, 50]) for (const rh of [5, 20, 50, 80, 100]) for (const speed2m of [0.05, 0.5, 2, 6, 15])
+    for (const tair of [5, 15, 25, 35, 45, 50]) for (const rh of [5, 20, 50, 80, 100]) for (const speed2m of [0.05, 0.5, 2, 6, 15, 40, 80])
       for (const [solar, fdir, cza] of [[0, 0, -0.5], [60, 0, 0.02], [300, 0.3, 0.3], [700, 0.7, 0.7], [1100, 0.9, 1]] as const)
         for (const pres of [650, 850, 1013]) {
           const r = solveWbgt({ tair, rh, pres, speed2m, solar, fdir, cza });

@@ -56,4 +56,4 @@ Forecast, historical weather and place search by [Open-Meteo](https://open-meteo
 
 ## Reference values used in tests
 
-`tests/unit/fixtures/osha-wbgt-reference.csv` holds results computed with the code of the US OSHA Outdoor WBGT Calculator (https://www.osha.gov/heat-exposure/wbgt-calculator), a work of the US Government, for inputs chosen by this project.
+`tests/unit/fixtures/osha-wbgt-reference.csv` holds numbers computed, for inputs chosen by this project, with the code that the US OSHA Outdoor WBGT Calculator (https://www.osha.gov/heat-exposure/wbgt-calculator) runs in the browser. That page credits the code as "Original WBGT software Copyright © 2008, UChicago Argonne, LLC, WBGT, Version 1.1, James C. Liljegren", the program whose licence is reproduced above. Only the computed numbers are included here, not the code.

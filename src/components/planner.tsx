@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { CloudSun, Droplets, History, MapPin, Search, ShieldCheck, Sunrise, Sunset, Timer, TriangleAlert, Users } from "lucide-react";
 import { tryBuildPlan, type HourPlan, type PlanInput, type Workload } from "@/lib/heat";
-import { REPLAYS, type ForecastDay, type Place } from "@/lib/weather";
+import { REPLAYS, dayOffset, type ForecastDay, type Place } from "@/lib/weather";
 import { durationLabel, hourLabel } from "@/lib/i18n";
 import { dateLabel } from "@/lib/message";
 import { BAND_COLOR, HeatDial } from "./heat-dial";
@@ -69,6 +69,14 @@ export function Planner() {
   const [newWorkers, setNewWorkers] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
   const reqId = useRef(0);
+  // the clock used to label forecast days; refreshed every minute so "Today" moves at the place's midnight
+  const [clock, setClock] = useState(0);
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- read the clock after hydration
+    setClock(Date.now());
+    const timer = setInterval(() => setClock(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
 
   // place search, debounced; a newer request always wins
   useEffect(() => {
@@ -257,7 +265,10 @@ export function Planner() {
                           source.day === i ? "bg-shade text-paper" : "bg-paper text-ink-soft"
                         }`}
                       >
-                        {d.offset !== undefined && dayNames[d.offset] ? dayNames[d.offset] : dateLabel(lang, d.date)}
+                        {(() => {
+                          const off = clock > 0 && source.kind === "live" ? dayOffset(d.date, d.weather, source.place.lon, clock) : d.offset;
+                          return off !== undefined && dayNames[off] ? dayNames[off] : dateLabel(lang, d.date);
+                        })()}
                       </button>
                     ))}
                   </div>
@@ -486,7 +497,7 @@ export function Planner() {
                 <p className="mt-1 text-xs text-ink-soft">{t("estimate")}</p>
               </section>
 
-              <SharePanel plan={plan} input={input} placeName={placeName} lat={place.lat} lon={place.lon} date={date} />
+              <SharePanel plan={plan} input={input} placeName={placeName} lat={place.lat} lon={place.lon} date={date} countryCode={place.countryCode} />
             </>
           )}
         </div>

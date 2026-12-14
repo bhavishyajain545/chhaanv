@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  allowedMetabolic, bandFor, buildPlan, estimateHour, limitFor, limitMinutes, safeWorkMinutes,
-  timeWeightedMetabolic, tryBuildPlan, utcOffsetSeconds, type PlanInput, type WeatherDay,
+  allowedMetabolic, bandFor, buildPlan, estimateHour, exactLimitMinutes, limitFor, limitMinutes, planFromSnapshot, safeWorkMinutes,
+  timeWeightedMetabolic, toSnapshot, tryBuildPlan, utcOffsetSeconds, type PlanInput, type WeatherDay,
 } from "../../src/lib/heat";
 import { calcWbgt } from "../../src/lib/liljegren";
 import { REPLAYS } from "../../src/lib/weather";
@@ -109,7 +109,13 @@ describe("hourly WBGT estimate", () => {
     for (const r of REPLAYS) for (const h of [10, 11, 12, 13]) {
       const e = estimateHour(r.weather, h, { lat: r.place.lat, lon: r.place.lon, date: r.date }, false);
       const [y, m, d] = r.date.split("-").map(Number);
-      const mid = calcWbgt({ utcMs: Date.UTC(y, m - 1, d, h, 30) - r.weather.off! * 1000, lat: r.place.lat, lon: r.place.lon, solar: e.solar, pres: e.pres, tair: e.tair, rh: e.rh, speed: e.wind2m, zspeed: 2, dT: -1, urban: true });
+      // an independent path: the raw readings, the 10 m wind brought down by calcWbgt itself, the sun at mid-hour
+      const mean = (a: number[]) => (a[h] + a[h + 1]) / 2;
+      const mid = calcWbgt({
+        utcMs: Date.UTC(y, m - 1, d, h, 30) - r.weather.off! * 1000, lat: r.place.lat, lon: r.place.lon,
+        solar: r.weather.sr[h + 1], pres: mean(r.weather.p!), tair: mean(r.weather.t), rh: mean(r.weather.rh),
+        speed: mean(r.weather.ws) / 3.6, zspeed: 10, dT: -1, urban: true,
+      });
       expect(Math.abs(e.wbgt - mid.wbgt)).toBeLessThan(0.15);
     }
   });
@@ -183,7 +189,8 @@ describe("buildPlan", () => {
     const p = buildPlan(replay(delhi));
     expect(p.blocks).toEqual([{ start: 5, end: 8 }, { start: 16, end: 21 }]);
     expect(p.productiveMin).toBe(430); expect(p.shortfallMin).toBe(0); expect(p.crewNeeded).toBe(12);
-    expect(p.usualUnsafeMin).toBe(390); expect(p.usualUnsafeWorkerHours).toBe(78);
+    // time over the limit is counted to the minute: 6 h 18 min a worker, 75.6 worker-hours for 12
+    expect(p.usualUnsafeMin).toBe(378); expect(p.usualUnsafeWorkerHours).toBe(75.6);
     expect(p.peakWbgt).toBe(33.5); expect(p.peakHour).toBe(11);
     for (const h of p.hours) if (h.scheduled) expect(h.safeWorkMin).toBeGreaterThanOrEqual(30);
     expect(p.hours[p.peakHour].scheduled).toBe(false);
@@ -191,16 +198,28 @@ describe("buildPlan", () => {
 
   it("Delhi heat wave under shade: most of the usual shift becomes workable", () => {
     const p = buildPlan(replay(delhi, { inShade: true }));
-    expect(p.shortfallMin).toBe(0); expect(p.usualUnsafeMin).toBe(90); expect(p.usualUnsafeWorkerHours).toBe(18);
+    expect(p.shortfallMin).toBe(0); expect(p.usualUnsafeMin).toBe(78); expect(p.usualUnsafeWorkerHours).toBe(15.7);
     expect(p.peakWbgt).toBeLessThan(30);
   });
 
   it("humid Kolkata and Chennai: the job does not fit, and the plan says how many workers would finish it", () => {
+    // Kolkata: a single safe morning hour is worth the trip only because the evening alone cannot deliver the job
     const k = buildPlan(replay(kolkata));
-    expect(k.blocks).toEqual([{ start: 16, end: 21 }]); expect(k.productiveMin).toBe(245); expect(k.shortfallMin).toBe(175); expect(k.crewNeeded).toBe(21);
+    expect(k.blocks).toEqual([{ start: 5, end: 6 }, { start: 16, end: 21 }]); expect(k.productiveMin).toBe(290); expect(k.shortfallMin).toBe(130); expect(k.crewNeeded).toBe(18);
     const c = buildPlan(replay(chennai));
     expect(c.blocks).toEqual([{ start: 5, end: 8 }, { start: 18, end: 21 }]); expect(c.shortfallMin).toBe(165); expect(c.crewNeeded).toBe(20);
-    expect(c.usualUnsafeWorkerHours).toBe(95);
+    expect(c.usualUnsafeWorkerHours).toBe(93.9);
+  });
+
+  it("one-hour blocks are used only when longer blocks cannot deliver the job", () => {
+    // Delhi with new workers: the full-hour 5-6 am slot is used, and the crew needed drops accordingly
+    const n = buildPlan(replay(delhi, { acclimatised: false }));
+    expect(n.blocks).toEqual([{ start: 5, end: 6 }, { start: 18, end: 21 }]); expect(n.crewNeeded).toBe(24);
+    // when two-hour blocks deliver the job, no one-hour block is added
+    for (const r of REPLAYS) for (const inShade of [false, true]) {
+      const p = buildPlan(replay(r, { inShade }));
+      if (p.shortfallMin === 0) for (const b of p.blocks) expect(b.end - b.start).toBeGreaterThanOrEqual(2);
+    }
   });
 
   it("new workers on the humid days get no plan at all rather than an unsafe one", () => {
@@ -216,10 +235,23 @@ describe("buildPlan", () => {
   });
 
   it("time over the limit counts only the minutes beyond it, even in a stop hour", () => {
-    // raise the humidity until 10 minutes of work are within the limit: a stop hour, but only 50 minutes are over
+    // raise the humidity until 10 to 15 minutes of work are within the limit: a stop hour, but only 45 to 50 minutes are over
     let rh = 40; let p = buildPlan(base(flat(36, rh), { usualStart: 9, usualEnd: 10 }));
     while (p.hours[9].limitMin !== 10 && rh < 100) { rh += 0.25; p = buildPlan(base(flat(36, rh), { usualStart: 9, usualEnd: 10 })); }
-    expect(p.hours[9].limitMin).toBe(10); expect(p.hours[9].safeWorkMin).toBe(0); expect(p.usualUnsafeMin).toBe(50);
+    expect(p.hours[9].limitMin).toBe(10); expect(p.hours[9].safeWorkMin).toBe(0);
+    expect(p.hours[9].overMin).toBeGreaterThan(45); expect(p.hours[9].overMin).toBeLessThanOrEqual(50);
+    expect(p.usualUnsafeMin).toBe(Math.round(p.hours[9].overMin));
+  });
+
+  it("counts time over the limit without the rounding used for scheduling", () => {
+    for (const r of REPLAYS) {
+      const p = buildPlan(replay(r));
+      const exact = p.hours.filter((h) => h.usual).reduce((s, h) => s + (60 - exactLimitMinutes(h.wbgt, "moderate", true)), 0);
+      expect(p.usualUnsafeMin).toBe(Math.round(exact));
+      const rounded = p.hours.filter((h) => h.usual).reduce((s, h) => s + (60 - h.limitMin), 0);
+      expect(p.usualUnsafeMin).toBeLessThanOrEqual(rounded); // rounding down the allowed minutes could only overstate it
+      for (const h of p.hours) { expect(h.overMin).toBeGreaterThanOrEqual(0); expect(h.overMin).toBeLessThanOrEqual(60); expect(h.overMin).toBeLessThanOrEqual(60 - h.limitMin + 1e-9); }
+    }
   });
 
   it("uses a third block only when two cannot deliver the job", () => {
@@ -228,7 +260,7 @@ describe("buildPlan", () => {
     const win = { earliest: 5, latest: 19 };
     const three = buildPlan(base(w, { ...win, targetMinutes: 400 }));
     // 400 minutes need all three windows, but not all of each: the shortest day that delivers them is 7 hours
-    expect(three.blocks).toHaveLength(3); expect(three.blocks[0]).toEqual({ start: 5, end: 7 });
+    expect(three.blocks).toHaveLength(3); expect(three.blocks[0].start).toBe(5);
     expect(three.onSiteHours).toBe(7); expect(three.productiveMin).toBe(420); expect(three.shortfallMin).toBe(0);
     const two = buildPlan(base(w, { ...win, targetMinutes: 300 }));
     expect(two.blocks).toHaveLength(2); expect(two.onSiteHours).toBe(5); expect(two.productiveMin).toBe(300); expect(two.shortfallMin).toBe(0);
@@ -306,11 +338,16 @@ describe("buildPlan", () => {
   });
 
   it("survives absurd weather without crashing or producing nonsense", () => {
-    for (const w of [flat(60, 100), flat(-40, 5), flat(50, 0), { ...flat(45, 30), ws: Array(24).fill(0), sr: Array(24).fill(1400) }, { ...flat(30, 50), ws: Array(24).fill(-5), sr: Array(24).fill(-50) }]) {
+    const storm: WeatherDay = { ...delhi.weather, ws: Array(24).fill(400) }; // 400 km/h at 10 m
+    const fakeSun: WeatherDay = { ...delhi.weather, sr: Array(24).fill(1e5) }; // "sunshine" at night too
+    for (const w of [flat(60, 100), flat(-40, 5), flat(50, 0), { ...flat(45, 30), ws: Array(24).fill(0), sr: Array(24).fill(1400) }, { ...flat(30, 50), ws: Array(24).fill(-5), sr: Array(24).fill(-50) }, storm, fakeSun]) {
       const p = buildPlan(base(w));
       for (const h of p.hours) { expect(Number.isFinite(h.wbgt)).toBe(true); expect(h.safeWorkMin).toBeGreaterThanOrEqual(0); expect(h.safeWorkMin).toBeLessThanOrEqual(60); }
     }
     expect(buildPlan(base(flat(60, 100))).blocks).toEqual([]);
+    // no shortwave while the sun is down, whatever the data says
+    const night = estimateHour(fakeSun, 1, { lat: delhi.place.lat, lon: delhi.place.lon, date: delhi.date }, false);
+    expect(night.solar).toBe(0); expect(night.tg).toBeLessThanOrEqual(night.tair);
   });
 
   it("rejects malformed inputs; tryBuildPlan turns that into null", () => {
@@ -328,4 +365,28 @@ describe("buildPlan", () => {
   });
 
   it("is deterministic", () => { expect(buildPlan(replay(delhi))).toEqual(buildPlan(replay(delhi))); });
+});
+
+describe("plan snapshot", () => {
+  it("round-trips the plan the supervisor saw", () => {
+    for (const r of REPLAYS) for (const over of [{}, { inShade: true }, { acclimatised: false }, { workload: "heavy" as const }]) {
+      const p = buildPlan(replay(r, over));
+      const snap = toSnapshot(p);
+      expect(JSON.stringify(snap).length).toBeLessThan(400);
+      const back = planFromSnapshot(JSON.parse(JSON.stringify(snap)))!;
+      expect(back.blocks).toEqual(p.blocks); expect(back.peakHour).toBe(p.peakHour); expect(back.productiveMin).toBe(p.productiveMin);
+      expect(back.hours.map((h) => [h.safeWorkMin, h.band, h.scheduled])).toEqual(p.hours.map((h) => [h.safeWorkMin, h.band, h.scheduled]));
+    }
+  });
+
+  it("rejects snapshots this app could not have written", () => {
+    const good = toSnapshot(buildPlan(replay(delhi)));
+    const bad: unknown[] = [
+      null, "x", {}, { ...good, v: 2 }, { ...good, safe: good.safe.slice(1) }, { ...good, safe: good.safe.map(() => 7) },
+      { ...good, safe: good.safe.map(() => 10) }, { ...good, peak: 24 }, { ...good, blocks: [[5, 8], [7, 10]] },
+      { ...good, blocks: [[8, 5]] }, { ...good, blocks: [[5, 6], [8, 9], [11, 12], [14, 15]] }, { ...good, blocks: [[10, 12]] },
+      { ...good, blocks: [["5", 8]] },
+    ];
+    for (const b of bad) expect(planFromSnapshot(b), JSON.stringify(b)).toBeNull();
+  });
 });

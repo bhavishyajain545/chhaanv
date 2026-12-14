@@ -2,6 +2,13 @@ import { expect, test, type Page } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { createClient } from "@aws-amplifygen3/backend-client-js";
 import delhi from "../../src/data/replay/delhi.json";
+import { buildPlan, toSnapshot } from "../../src/lib/heat";
+import { hourLabel } from "../../src/lib/i18n";
+
+const replayWeather = () => ({
+  t: delhi.hourly.temperature_2m, rh: delhi.hourly.relative_humidity_2m, tw: delhi.hourly.wet_bulb_temperature_2m,
+  sr: delhi.hourly.shortwave_radiation, ws: delhi.hourly.wind_speed_10m, p: delhi.hourly.surface_pressure,
+});
 
 // the local stack's Data API, as `aws amplifygen3 local run` exposes it
 const BACKEND = process.env.AMPLIFY_BACKEND_URL ?? "http://localhost:3001";
@@ -38,8 +45,8 @@ test.describe("planner", () => {
     await expect(blocks).toContainText("5 am – 8 am");
     await expect(blocks).toContainText("Long break: 8 am – 4 pm");
     await expect(blocks).toContainText("4 pm – 9 pm");
-    await expect(page.getByTestId("hero-usual-over")).toHaveText("78");
-    await expect(page.getByTestId("usual-unsafe")).toHaveText("6 h 30 min");
+    await expect(page.getByTestId("hero-usual-over")).toHaveText("75.6");
+    await expect(page.getByTestId("usual-unsafe")).toHaveText("6 h 18 min");
     await expect(page.getByTestId("shortfall")).toHaveCount(0); // split around the heat, the 7-hour job fits
     await expect(page.getByTestId("crew-message")).toContainText("काम: सुबह 5 बजे से सुबह 8 बजे तक");
     // the numbers behind the hottest hour are on the page: WBGT, globe and natural wet-bulb temperatures
@@ -53,20 +60,20 @@ test.describe("planner", () => {
     await page.goto("/");
     const hero = page.getByTestId("hero-usual-over");
     const workers = page.getByRole("spinbutton", { name: "Workers" });
-    await expect(hero).toHaveText("78");
+    await expect(hero).toHaveText("75.6");
     await workers.fill("20");
-    await expect(hero).toHaveText("130");
+    await expect(hero).toHaveText("125.9");
     await workers.fill(""); // the field can be emptied while typing; the plan falls back to one worker
-    await expect(hero).toHaveText("6.5");
+    await expect(hero).toHaveText("6.3");
     await workers.fill("5");
     await expect(workers).toHaveValue("5");
     await workers.fill("12");
     await page.getByText("Work is under shade").click();
-    await expect(hero).toHaveText("18"); // under shade, most of the usual shift is within the limit
+    await expect(hero).toHaveText("15.7"); // under shade, most of the usual shift is within the limit
     await expect(page.getByTestId("shortfall")).toHaveCount(0);
     await page.getByText("Light", { exact: true }).click();
     const light = Number((await hero.count()) ? await hero.innerText() : "0");
-    expect(light).toBeLessThan(18);
+    expect(light).toBeLessThan(15.7);
     // heavy work in open sun on the same day does not fit: the app says how many workers would finish it
     await page.getByText("Work is under shade").click();
     await page.getByText("Heavy", { exact: true }).click();
@@ -76,8 +83,10 @@ test.describe("planner", () => {
   test("the humid coast: the job does not fit, and with new workers there is no plan at all", async ({ page }) => {
     await page.goto("/");
     await page.getByRole("button", { name: /Kolkata/ }).click();
+    // only the evening is long enough; one safe morning hour is added because the evening alone falls short
+    await expect(page.getByTestId("plan-blocks")).toContainText("5 am – 6 am");
     await expect(page.getByTestId("plan-blocks")).toContainText("4 pm – 9 pm");
-    await expect(page.getByTestId("shortfall")).toContainText("21 workers instead of 12");
+    await expect(page.getByTestId("shortfall")).toContainText("18 workers instead of 12");
     await page.getByRole("button", { name: /Chennai/ }).click();
     await expect(page.getByTestId("shortfall")).toContainText("20 workers instead of 12");
     await page.getByText("Crew includes new workers").click();
@@ -138,18 +147,26 @@ test.describe("weather API", () => {
     }
   });
 
-  test("a caller who hammers the API is slowed down, others are not", async ({ request }) => {
-    const hammer = { "x-forwarded-for": "203.0.113.77" };
-    const statuses: number[] = [];
-    for (let i = 0; i < 45; i++) statuses.push((await request.get("/api/places?q=Pune", { headers: hammer })).status());
-    expect(statuses.slice(0, 40).every((s) => s === 200 || s === 502)).toBe(true);
-    expect(statuses.slice(40)).toEqual([429, 429, 429, 429, 429]);
-    const refused = await request.get("/api/places?q=Pune", { headers: hammer });
-    expect(Number(refused.headers()["retry-after"])).toBeGreaterThan(0);
-    expect((await request.get("/api/places?q=Pune", { headers: { "x-forwarded-for": "203.0.113.78" } })).status()).not.toBe(429);
+  test("only requests that reach Open-Meteo are limited: cached answers always come back", async ({ request }) => {
+    const me = { "x-forwarded-for": "203.0.113.79" };
+    // the same place again and again is served from the cache and never limited
+    const same: number[] = [];
+    for (let i = 0; i < 30; i++) same.push((await request.get("/api/places?q=Pune", { headers: me })).status());
+    expect(same.filter((x) => x === 429)).toEqual([]);
+    // 22 different places in a minute from one caller: the last two have to wait
     const w: number[] = [];
-    for (let i = 0; i < 22; i++) w.push((await request.get("/api/weather?lat=18.52&lon=73.86", { headers: { "x-forwarded-for": "203.0.113.79" } })).status());
+    for (let i = 0; i < 22; i++) w.push((await request.get(`/api/weather?lat=${(18.6 + i * 0.01).toFixed(2)}&lon=73.86`, { headers: me })).status());
+    expect(w.slice(0, 20).every((x) => x === 200 || x === 502)).toBe(true);
     expect(w.slice(20)).toEqual([429, 429]);
+    const refused = await request.get("/api/weather?lat=18.99&lon=73.86", { headers: me });
+    expect(refused.status()).toBe(429);
+    expect(Number(refused.headers()["retry-after"])).toBeGreaterThan(0);
+    // ...but a place that is already cached still comes back for that caller, and other callers are not affected
+    if (w[0] === 200) expect((await request.get("/api/weather?lat=18.60&lon=73.86", { headers: me })).status()).toBe(200);
+    expect((await request.get("/api/weather?lat=18.99&lon=73.86", { headers: { "x-forwarded-for": "203.0.113.80" } })).status()).not.toBe(429);
+    // the answer is private: no shared cache may keep a "today" that has become yesterday
+    const ok = await request.get("/api/weather?lat=18.60&lon=73.86", { headers: me });
+    if (ok.status() === 200) expect(ok.headers()["cache-control"]).toContain("private");
   });
 
   test("place search ignores too-short and too-long queries", async ({ request }) => {
@@ -181,6 +198,8 @@ test.describe("crew page", () => {
     // the demo plan is for a day in 2024: it must say so, and must not give "right now" advice
     await expect(page.getByTestId("not-today")).toContainText("आज का नहीं");
     await expect(page.getByTestId("crew-now")).toHaveCount(0);
+    // a site in India gets India's emergency numbers
+    await expect(page.getByTestId("emergency")).toContainText("108");
     await page.getByRole("button", { name: "मैं ठीक हूँ" }).click();
     await expect(page.getByTestId("checkin-note")).toHaveText("पहले अपना नाम लिखें।");
     await page.getByLabel("आपका नाम").fill(`Ramesh ${stamp}`);
@@ -193,6 +212,37 @@ test.describe("crew page", () => {
     await page.goto("/");
     await expect(page.getByRole("heading", { level: 1 })).toContainText("shade of the clock");
     expect(errors).toEqual([]);
+  });
+
+  test("a plan for today shows 'right now' by the site's clock, on a phone set to another time zone", async ({ browser }) => {
+    // a supervisor saves today's plan for New Delhi (UTC+5:30)
+    const sup = anon();
+    const email = `check-c-${stamp}@example.com`;
+    expect((await sup.auth.signUp.email({ email, password, name: "c" })).error).toBeNull();
+    expect((await sup.auth.signIn.email({ email, password })).error).toBeNull();
+    console.log(`test user to delete: ${email}`);
+    const ist = (ms: number) => new Date(ms + 19800_000);
+    const todayIst = ist(Date.now()).toISOString().slice(0, 10);
+    const weather = { ...replayWeather(), off: 19800 };
+    const plan = buildPlan({ weather, lat: 28.61, lon: 77.21, date: todayIst, workload: "moderate", inShade: false, acclimatised: true, targetMinutes: 420, earliest: 5, latest: 21, usualStart: 9, usualEnd: 17, crewSize: 12 });
+    const made = await sup.from("plans").insert({
+      site_name: `clock ${stamp}`, place_name: "New Delhi, Delhi, India", lat: 28.61, lon: 77.21, plan_date: todayIst, workload: "moderate", crew_size: 12,
+      in_shade: false, acclimatised: true, target_minutes: 420, earliest: 5, latest: 21, usual_start: 9, usual_end: 17, weather,
+      usual_unsafe_minutes: plan.usualUnsafeMin, productive_minutes: plan.productiveMin, peak_wbgt: plan.peakWbgt,
+      plan_snapshot: toSnapshot(plan), country_code: "IN",
+    }).select("share_code").single();
+    expect(made.error).toBeNull();
+
+    // the worker's phone is set to Gulf time (UTC+4), an hour and a half behind the site
+    const ctx = await browser.newContext({ timezoneId: "Asia/Dubai", viewport: { width: 390, height: 800 } });
+    const worker = await ctx.newPage();
+    await worker.goto(`/p/${made.data!.share_code}`);
+    await expect(worker.getByTestId("not-today")).toHaveCount(0);
+    const before = ist(Date.now()).getUTCHours();
+    const label = await worker.getByTestId("crew-now").innerText();
+    const after = ist(Date.now()).getUTCHours();
+    expect([hourLabel("hi", before), hourLabel("hi", after)].some((l) => label.includes(l))).toBe(true);
+    await ctx.close();
   });
 
   test("unknown or malformed codes show a plain message", async ({ page }) => {
@@ -242,6 +292,8 @@ test.describe("supervisor flow", () => {
     const card = page.getByTestId("plan-card").filter({ hasText: stamp });
     await expect(card).toBeVisible();
     await expect(card.getByTestId("plan-alert")).toContainText("Sunita");
+    await expect(page.getByTestId("alerts")).toContainText("Sunita");
+    await expect(page.getByTestId("alerts")).toContainText(stamp); // which site
     await expect(card.getByTestId("checkin-list")).toContainText("Feeling unwell");
     await expect(card.locator("img[src='x']")).toHaveCount(0);
     expect(await card.getByTestId("checkin-list").innerText()).not.toContain("<");
@@ -319,7 +371,7 @@ test.describe("data access rules, straight at the Data API", () => {
   test("the shared plan exposes no owner or internal id, and only by exact code", async () => {
     const { data } = await anon().rpc("get_shared_plan", { p_code: "demo-delhi-heatwave" });
     expect(Object.keys(data).sort()).toEqual(
-      ["acclimatised", "crew_size", "earliest", "in_shade", "lat", "latest", "lon", "place_name", "plan_date", "share_code", "site_name", "target_minutes", "usual_end", "usual_start", "weather", "workload"],
+      ["acclimatised", "country_code", "crew_size", "earliest", "in_shade", "lat", "latest", "lon", "place_name", "plan_date", "plan_snapshot", "share_code", "site_name", "target_minutes", "usual_end", "usual_start", "weather", "workload"],
     );
     for (const code of ["demo-delhi", "demo-delhi-heatwave%", "%", "", "DEMO-DELHI-HEATWAVE", "' or 1=1 --"]) {
       expect((await anon().rpc("get_shared_plan", { p_code: code })).data, code).toBeNull();
@@ -333,6 +385,9 @@ test.describe("data access rules, straight at the Data API", () => {
     expect(await send("demo-delhi-heatwave", "A", null)).toEqual({ ok: false, reason: "bad_status" });
     expect(await send("demo-delhi-heatwave", "  <>&\"  ", "ok")).toEqual({ ok: false, reason: "name_required" });
     expect(await send("demo-delhi-heatwave", null, "ok")).toEqual({ ok: false, reason: "name_required" });
+    // invisible and text-direction characters are not a name
+    expect(await send("demo-delhi-heatwave", "\u200b\u200b\u200b", "unwell")).toEqual({ ok: false, reason: "name_required" });
+    expect(await send("demo-delhi-heatwave", "\u202e\u2066 \u00ad", "ok")).toEqual({ ok: false, reason: "name_required" });
   });
 
   test("owners are isolated; forged owners, codes and impossible numbers are refused", async () => {
@@ -364,6 +419,9 @@ test.describe("data access rules, straight at the Data API", () => {
     expect((await b.from("plans").insert(row({ crew_size: 100000 }))).error).not.toBeNull();
     expect((await b.from("plans").insert(row({ weather: { t: [1] } }))).error).not.toBeNull();
     expect((await b.from("plans").insert(row({ workload: "extreme" }))).error).not.toBeNull();
+    expect((await b.from("plans").insert(row({ plan_snapshot: { v: 1, blocks: [], safe: [60], peak: 1 } }))).error).not.toBeNull();
+    expect((await b.from("plans").insert(row({ plan_snapshot: { v: 1, blocks: [], safe: Array(24).fill(60), peak: 1, pad: "x".repeat(5000) } }))).error).not.toBeNull();
+    expect((await b.from("plans").insert(row({ country_code: "india" }))).error).not.toBeNull();
     expect((await b.from("plans").select("id")).data).toEqual([]);
 
     // a worker's check-in reaches A, not B, and nobody can insert one directly
@@ -374,9 +432,39 @@ test.describe("data access rules, straight at the Data API", () => {
     expect((await a.from("checkins").insert({ plan_id: id, worker_name: "x", status: "ok" })).error).not.toBeNull();
     expect((await anon().rpc("crew_status", { p_code: share_code })).data).toMatchObject({ ok: 0, thirsty: 0, unwell: 0, stopped: 1 });
 
+    // the alerts view: A sees the alert, B and signed-out callers see nothing
+    const alertsA = await a.from("recent_alerts").select("plan_id, site_name, worker_name, status");
+    expect(alertsA.data).toEqual([{ plan_id: id, site_name: `rules ${stamp}`, worker_name: "Meena Devi script", status: "stopped" }]);
+    expect((await b.from("recent_alerts").select("id")).data).toEqual([]);
+    expect((await anon().from("recent_alerts").select("id")).error?.code).toBe("42501");
+
+    // the same name and status again within 10 minutes is one message, not a second row
+    for (let i = 0; i < 3; i++) expect((await anon().rpc("submit_checkin", { p_code: share_code, p_name: "meena devi SCRIPT", p_status: "stopped" })).data).toEqual({ ok: true });
+    expect((await a.from("checkins").select("id").eq("plan_id", id)).data).toHaveLength(1);
+
+    // a flood of routine taps cannot block an urgent one: routine and urgent are capped apart
+    const worker = anon();
+    let refused = 0;
+    for (let i = 0; i < 125; i++) {
+      const r = await worker.rpc("submit_checkin", { p_code: share_code, p_name: `filler ${i}`, p_status: "ok" });
+      if ((r.data as { reason?: string } | null)?.reason === "too_many") refused++;
+    }
+    expect(refused).toBe(5); // 120 routine check-ins an hour on one plan, no more
+    expect((await anon().rpc("submit_checkin", { p_code: share_code, p_name: "Ravi", p_status: "unwell" })).data).toEqual({ ok: true });
+    const latest = await a.from("recent_alerts").select("worker_name").order("created_at", { ascending: false });
+    expect(latest.data!.map((r) => r.worker_name)).toContain("Ravi");
+
     // the demo plan cannot be deleted by a real user
     expect((await a.from("plans").delete().eq("share_code", "demo-delhi-heatwave").select()).data ?? []).toEqual([]);
     expect((await anon().rpc("get_shared_plan", { p_code: "demo-delhi-heatwave" })).data).not.toBeNull();
+
+    // a plan saved with a snapshot is shown to the crew as saved
+    const snap = { v: 1, model: "test", blocks: [[6, 9]], safe: Array(24).fill(60), peak: 14 };
+    const withSnap = await a.from("plans").insert(row({ site_name: `snap ${stamp}`, plan_snapshot: snap, country_code: "NP" })).select("id, share_code").single();
+    expect(withSnap.error).toBeNull();
+    const shared = (await anon().rpc("get_shared_plan", { p_code: withSnap.data!.share_code })).data;
+    expect(shared.plan_snapshot).toEqual(snap); expect(shared.country_code).toBe("NP");
+    expect((await a.from("plans").delete().eq("id", withSnap.data!.id).select("id")).data).toEqual([{ id: withSnap.data!.id }]);
 
     // clean up: A deletes the plan, its check-ins go with it, the totals return
     expect((await a.from("plans").delete().eq("id", id).select("id")).data).toEqual([{ id }]);

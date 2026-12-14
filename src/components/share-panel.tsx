@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import QRCode from "qrcode";
 import { Check, Copy, ExternalLink, MessageCircle, Square, Volume2 } from "lucide-react";
-import type { Plan, PlanInput } from "@/lib/heat";
+import { toSnapshot, type Plan, type PlanInput } from "@/lib/heat";
 import { crewMessage, crewSpeech, dateLabel } from "@/lib/message";
 import type { Lang } from "@/lib/i18n";
 import { backend } from "@/lib/backend";
@@ -19,6 +19,7 @@ interface Props {
   lat: number;
   lon: number;
   date: string;
+  countryCode?: string;
 }
 
 const SAVED_STORE = "chhaanv.saved";
@@ -69,7 +70,7 @@ export function QrImage({ value, size = 148 }: { value: string; size?: number })
   return <img src={src} width={size} height={size} alt={alt} className="rounded-lg border border-line" />;
 }
 
-export function SharePanel({ plan, input, placeName, lat, lon, date }: Props) {
+export function SharePanel({ plan, input, placeName, lat, lon, date, countryCode }: Props) {
   const { t } = useLang();
   const session = useSession();
   const speech = useSpeech();
@@ -77,7 +78,7 @@ export function SharePanel({ plan, input, placeName, lat, lon, date }: Props) {
   const [siteName, setSiteName] = useState("");
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<"saveFailed" | "backendDown" | null>(null);
+  const [saveError, setSaveError] = useState<"saveFailed" | "backendDown" | "capReached" | null>(null);
   // plan inputs → share code, for this browser tab: saving the same plan twice must not make a second link
   const [savedCodes, setSavedCodes] = useState<Record<string, string>>({});
   const [showAuth, setShowAuth] = useState(false);
@@ -100,7 +101,7 @@ export function SharePanel({ plan, input, placeName, lat, lon, date }: Props) {
   const savedCode = session.status === "in" ? savedCodes[`${session.user.id}|${planKey}`] : undefined;
   const link = savedCode ? `${window.location.origin}/p/${savedCode}` : undefined;
 
-  const msgInput = { lang: msgLang, siteName, placeName, dateLabel: dateLabel(msgLang, date), plan, link };
+  const msgInput = { lang: msgLang, siteName, placeName, dateLabel: dateLabel(msgLang, date), plan, countryCode, link };
   const message = crewMessage(msgInput);
 
   async function copy() {
@@ -141,10 +142,17 @@ export function SharePanel({ plan, input, placeName, lat, lon, date }: Props) {
           usual_unsafe_minutes: plan.usualUnsafeMin,
           productive_minutes: plan.productiveMin,
           peak_wbgt: plan.peakWbgt,
+          // the plan exactly as sent: the crew page shows this, whatever the heat model does later
+          plan_snapshot: toSnapshot(plan),
+          country_code: countryCode && /^[A-Z]{2}$/.test(countryCode) ? countryCode : null,
         })
         .select("share_code")
         .single();
-      if (error || !data?.share_code) return setSaveError((error as { status?: number } | null)?.status === 0 ? "backendDown" : "saveFailed");
+      if (error || !data?.share_code) {
+        const e = error as { status?: number; code?: string; message?: string } | null;
+        if (e?.code === "P0001" || /daily plan limit/i.test(e?.message ?? "")) return setSaveError("capReached");
+        return setSaveError(e?.status === 0 ? "backendDown" : "saveFailed");
+      }
       const next = { ...savedCodes, [`${session.user.id}|${planKey}`]: String(data.share_code) };
       setSavedCodes(next);
       try {

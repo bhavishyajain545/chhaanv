@@ -1,4 +1,4 @@
-import type { Plan } from "./heat";
+import type { SentPlan } from "./heat";
 import { durationLabel, hourLabel, tr, type Lang } from "./i18n";
 
 export interface MessageInput {
@@ -6,8 +6,15 @@ export interface MessageInput {
   siteName: string;
   placeName: string;
   dateLabel: string;
-  plan: Plan;
+  plan: SentPlan;
+  /** ISO country code of the site; decides the emergency number */
+  countryCode?: string | null;
   link?: string;
+}
+
+/** The emergency line for a site: India's numbers in India, a general instruction elsewhere. */
+export function emergencyText(lang: Lang, countryCode?: string | null): string {
+  return tr(lang, countryCode === "IN" ? "emergencyIN" : "emergencyOther");
 }
 
 interface Line {
@@ -15,7 +22,7 @@ interface Line {
   text: string;
 }
 
-function lines({ lang, siteName, placeName, dateLabel, plan, link }: MessageInput): Line[] {
+function lines({ lang, siteName, placeName, dateLabel, plan, countryCode, link }: MessageInput): Line[] {
   const L = (en: string, hi: string) => (lang === "en" ? en : hi);
   const out: Line[] = [];
   const title = siteName.trim() || L("Crew", "टीम");
@@ -23,7 +30,10 @@ function lines({ lang, siteName, placeName, dateLabel, plan, link }: MessageInpu
   out.push({ icon: "📍", text: `${placeName} · ${dateLabel}` });
 
   if (plan.blocks.length === 0) {
-    out.push({ icon: "⛔", text: L("No safe working hours on this day. Do not start work.", "इस दिन कोई सुरक्षित घंटा नहीं है। काम शुरू न करें।") });
+    out.push({
+      icon: "⛔",
+      text: L("No safe working hours in the hours allowed. Do not start work in them.", "दी गई समय-सीमा में कोई सुरक्षित घंटा नहीं है। उस दौरान काम शुरू न करें।"),
+    });
   } else {
     plan.blocks.forEach((b, i) => {
       out.push({
@@ -66,7 +76,7 @@ function lines({ lang, siteName, placeName, dateLabel, plan, link }: MessageInpu
     });
   }
   out.push({ icon: "💧", text: tr(lang, "crewDrink") });
-  out.push({ icon: "🚨", text: `${tr(lang, "crewSigns")} ${tr(lang, "emergency")}` });
+  out.push({ icon: "🚨", text: `${tr(lang, "crewSigns")} ${emergencyText(lang, countryCode)}` });
   if (link) out.push({ icon: "👉", text: L(`See the plan and check in: ${link}`, `प्लान देखें और अपना हाल बताएँ: ${link}`) });
   return out;
 }

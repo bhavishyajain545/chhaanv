@@ -30,9 +30,47 @@ interface Checkin {
   status: "ok" | "thirsty" | "unwell" | "stopped";
   created_at: string;
 }
+interface Alert extends Checkin {
+  site_name: string;
+}
 
-const POLL_MS = 8000;
+/** Every few seconds while the supervisor is here; once a minute when away or in another tab, never stopping. */
+const POLL_ACTIVE_MS = 8000;
+const POLL_AWAY_MS = 60_000;
 const IDLE_AFTER_MS = 15 * 60 * 1000;
+const MAX_ALERTS_SHOWN = 50;
+
+/** Tell the supervisor about new alerts: page title, sound, vibration and a notification where allowed. */
+function announceAlerts(unseen: Alert[], ctx: AudioContext | null, baseTitle: { current: string }, headline: (a: Alert) => string) {
+  if (typeof document === "undefined" || unseen.length === 0) return;
+  if (!baseTitle.current) baseTitle.current = document.title;
+  document.title = `(${unseen.length}) ⚠ ${baseTitle.current}`;
+  try {
+    if (ctx) beep(ctx);
+    navigator.vibrate?.([300, 150, 300]);
+    if ("Notification" in window && Notification.permission === "granted") {
+      new Notification(headline(unseen[0]), { body: unseen[0].site_name, tag: "chhaanv-alert" });
+    }
+  } catch {
+    /* a phone browser may not allow page notifications; the title and the banner still change */
+  }
+}
+
+/** A short two-tone beep. Browsers allow sound only after the page has been clicked or tapped once. */
+function beep(ctx: AudioContext) {
+  const t0 = ctx.currentTime;
+  for (const [i, freq] of [880, 660].entries()) {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0.0001, t0 + i * 0.25);
+    gain.gain.exponentialRampToValueAtTime(0.4, t0 + i * 0.25 + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + i * 0.25 + 0.22);
+    osc.connect(gain).connect(ctx.destination);
+    osc.start(t0 + i * 0.25);
+    osc.stop(t0 + i * 0.25 + 0.24);
+  }
+}
 
 const STATUS_CLS: Record<Checkin["status"], string> = {
   ok: "bg-shade-soft text-shade-deep",
@@ -46,7 +84,12 @@ export function Dashboard() {
   const session = useSession();
   const [plans, setPlans] = useState<PlanRow[] | null>(null);
   const [checkins, setCheckins] = useState<Checkin[]>([]);
-  const [urgent, setUrgent] = useState<Checkin[]>([]);
+  const [alerts, setAlerts] = useState<Alert[]>([]);
+  const seenAlerts = useRef<Set<number> | null>(null);
+  const audio = useRef<AudioContext | null>(null);
+  const [cueOn, setCueOn] = useState(false);
+  const [cueBlocked, setCueBlocked] = useState(false);
+  const baseTitle = useRef("");
   const [failed, setFailed] = useState(false);
   const [updated, setUpdated] = useState<Date | null>(null);
   const [nowMs, setNowMs] = useState(0);
@@ -54,6 +97,13 @@ export function Dashboard() {
   const busy = useRef(false);
   const lastActive = useRef(0);
   const [idle, setIdle] = useState(false);
+
+  // the newest announce function, so the polling loop always speaks the current language
+  const announceRef = useRef<(unseen: Alert[]) => void>(() => undefined);
+  useEffect(() => {
+    announceRef.current = (unseen) =>
+      announceAlerts(unseen, audio.current, baseTitle, (x) => `${x.worker_name}: ${t(`st_${x.status}` as Key)}`);
+  });
 
   const loadAll = useCallback(async () => {
     if (busy.current) return;
@@ -66,13 +116,14 @@ export function Dashboard() {
           .order("created_at", { ascending: false })
           .limit(50),
         backend().from("checkins").select("id, plan_id, worker_name, status, created_at").order("created_at", { ascending: false }).limit(300),
-        // asked for separately, so a flood of "I am fine" taps can never push a real alert out of the list
+        // Alerts come from their own view: the latest unwell or stopped check-in per worker per plan in the
+        // last two hours, across ALL of this supervisor's plans, filtered by the database clock. A flood of
+        // routine taps, or more than 50 plans, cannot push a real alert out.
         backend()
-          .from("checkins")
-          .select("id, plan_id, worker_name, status, created_at")
-          .in("status", ["unwell", "stopped"])
+          .from("recent_alerts")
+          .select("id, plan_id, site_name, worker_name, status, created_at")
           .order("created_at", { ascending: false })
-          .limit(100),
+          .limit(1000),
       ]);
       if (p.error || c.error || a.error) {
         setFailed(true);
@@ -80,11 +131,16 @@ export function Dashboard() {
         setFailed(false);
         setPlans((p.data ?? []) as PlanRow[]);
         const rows = (c.data ?? []) as Checkin[];
-        const urgent = (a.data ?? []) as Checkin[];
+        const fresh = (a.data ?? []) as Alert[];
         setCheckins(rows);
-        setUrgent(urgent);
+        setAlerts(fresh);
         setUpdated(new Date());
         setNowMs(Date.now());
+        // A cue for alerts not seen before on this page (none on the first load: those are already on screen).
+        const seen = seenAlerts.current;
+        const unseen = seen ? fresh.filter((x) => !seen.has(x.id)) : [];
+        seenAlerts.current = new Set([...(seen ?? []), ...fresh.map((x) => x.id)]);
+        if (unseen.length > 0) announceRef.current(unseen);
       }
     } catch {
       setFailed(true);
@@ -93,6 +149,20 @@ export function Dashboard() {
     }
   }, []);
 
+  async function enableCues() {
+    try {
+      const Ctx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (Ctx && !audio.current) audio.current = new Ctx();
+      await audio.current?.resume();
+      if (audio.current) beep(audio.current); // a test beep, so the supervisor knows what to listen for
+      if ("Notification" in window && Notification.permission === "default") await Notification.requestPermission();
+      setCueBlocked("Notification" in window && Notification.permission === "denied");
+    } catch {
+      /* sound or notifications are not available here; the banner still shows */
+    }
+    setCueOn(true);
+  }
+
   const signedIn = session.status === "in";
   const userId = session.status === "in" ? session.user.id : null;
   useEffect(() => {
@@ -100,33 +170,41 @@ export function Dashboard() {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- clear rows when the signed-in user changes
     setPlans(null);
     setCheckins([]);
-    setUrgent([]);
+    setAlerts([]);
+    seenAlerts.current = null;
   }, [userId]);
 
   useEffect(() => {
     if (!signedIn) return;
     // eslint-disable-next-line react-hooks/set-state-in-effect -- loads rows from the backend, then polls for new check-ins
     void loadAll();
-    // Poll only while the supervisor is here: an open tab left overnight must not keep the database awake.
+    // Every few seconds while the supervisor is here; once a minute when they are away or in another tab,
+    // so an alert still arrives within a minute, while an unattended tab does not hammer the database.
     lastActive.current = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const away = () => document.visibilityState !== "visible" || Date.now() - lastActive.current > IDLE_AFTER_MS;
+    const schedule = () => {
+      timer = setTimeout(() => {
+        setIdle(away());
+        void loadAll().finally(schedule);
+      }, away() ? POLL_AWAY_MS : POLL_ACTIVE_MS);
+    };
+    schedule();
     const touch = () => {
-      const wasIdle = Date.now() - lastActive.current > IDLE_AFTER_MS;
+      const wasAway = away();
       lastActive.current = Date.now();
-      if (wasIdle) {
+      if (document.visibilityState === "visible" && baseTitle.current) document.title = baseTitle.current;
+      if (wasAway && !away()) {
         setIdle(false);
-        void loadAll();
+        if (timer) clearTimeout(timer);
+        void loadAll().finally(schedule);
       }
     };
-    const events = ["pointerdown", "pointermove", "keydown", "visibilitychange"] as const;
-    events.forEach((e) => document.addEventListener(e, touch, { passive: true }));
-    const timer = setInterval(() => {
-      if (document.visibilityState !== "visible") return;
-      if (Date.now() - lastActive.current > IDLE_AFTER_MS) return setIdle(true);
-      void loadAll();
-    }, POLL_MS);
+    const events = ["pointerdown", "pointermove", "keydown", "visibilitychange", "focus"] as const;
+    events.forEach((e) => (e === "focus" ? window : document).addEventListener(e, touch, { passive: true }));
     return () => {
-      clearInterval(timer);
-      events.forEach((e) => document.removeEventListener(e, touch));
+      if (timer) clearTimeout(timer);
+      events.forEach((e) => (e === "focus" ? window : document).removeEventListener(e, touch));
     };
   }, [signedIn, loadAll]);
 
@@ -164,7 +242,7 @@ export function Dashboard() {
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const fmtTime = (iso: string) =>
     new Intl.DateTimeFormat(lang === "hi" ? "hi-IN" : "en-IN", { hour: "numeric", minute: "2-digit", day: "numeric", month: "short" }).format(new Date(iso));
-  const hourAgo = nowMs - 2 * 3600_000; // an unwell or stopped check-in stays flagged for two hours
+  const minutesAgo = (iso: string) => Math.max(0, Math.round((nowMs - Date.parse(iso)) / 60_000));
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-8">
@@ -181,6 +259,37 @@ export function Dashboard() {
         </Link>
       </div>
       {idle && <p className="mt-4 rounded-xl bg-sand-deep px-3 py-2 text-sm font-semibold text-ink-soft">{t("dashPaused")}</p>}
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          onClick={() => void enableCues()}
+          disabled={cueOn}
+          className="inline-flex items-center gap-2 rounded-xl border border-line bg-paper px-3 py-2 text-sm font-bold disabled:opacity-70"
+          data-testid="alert-cues"
+        >
+          <BellRing size={15} aria-hidden /> {t(cueOn ? "alertsCueOn" : "alertsCueOff")}
+        </button>
+        {cueOn && cueBlocked && <span className="text-xs text-ink-soft">{t("alertsCueBlocked")}</span>}
+      </div>
+      {alerts.length > 0 && (
+        <section role="alert" aria-labelledby="alerts-h" className="mt-4 rounded-3xl bg-stop p-4 text-white" data-testid="alerts">
+          <h2 id="alerts-h" className="flex items-center gap-2 font-display text-xl font-bold">
+            <BellRing size={20} aria-hidden /> {t("alertsTitle")} ({alerts.length})
+          </h2>
+          <ul className="mt-2 flex flex-col gap-1.5">
+            {alerts.slice(0, MAX_ALERTS_SHOWN).map((x) => (
+              <li key={x.id} className="flex flex-wrap items-baseline gap-x-2 rounded-xl bg-white/10 px-3 py-1.5 text-sm">
+                <bdi className="font-bold">{x.worker_name}</bdi>
+                <span>{t(`st_${x.status}` as Key)}</span>
+                <span className="text-white/80">
+                  · <bdi>{x.site_name}</bdi> · {t("alertAgo", { min: minutesAgo(x.created_at) })}
+                </span>
+              </li>
+            ))}
+          </ul>
+          {alerts.length > MAX_ALERTS_SHOWN && <p className="mt-2 text-sm">+{alerts.length - MAX_ALERTS_SHOWN}</p>}
+        </section>
+      )}
       {failed && <p role="alert" className="mt-4 rounded-xl bg-stop-soft px-3 py-2 text-sm font-semibold text-stop">{t("backendDown")}</p>}
       {plans === null && !failed && <p className="mt-8 text-ink-soft">…</p>}
       {plans && plans.length === 0 && (
@@ -189,7 +298,7 @@ export function Dashboard() {
       <div className="mt-6 grid gap-5 lg:grid-cols-2">
         {(plans ?? []).map((p) => {
           const mine = checkins.filter((c) => c.plan_id === p.id);
-          const alerts = urgent.filter((c) => c.plan_id === p.id && new Date(c.created_at).getTime() > hourAgo);
+          const planAlerts = alerts.filter((c) => c.plan_id === p.id);
           return (
             <article key={p.id} className="rounded-3xl border border-line bg-paper p-5" data-testid="plan-card">
               <div className="flex gap-4">
@@ -218,9 +327,16 @@ export function Dashboard() {
                   </div>
                 </div>
               </div>
-              {alerts.length > 0 && (
-                <p role="alert" className="mt-4 flex items-center gap-2 rounded-xl bg-stop px-3 py-2 text-sm font-bold text-white" data-testid="plan-alert">
-                  <BellRing size={16} aria-hidden /> {[...new Set(alerts.map((a) => a.worker_name))].join(", ")} {t("alertUnwell")}
+              {planAlerts.length > 0 && (
+                <p className="mt-4 flex flex-wrap items-center gap-x-1.5 gap-y-1 rounded-xl bg-stop px-3 py-2 text-sm font-bold text-white" data-testid="plan-alert">
+                  <BellRing size={16} aria-hidden />
+                  {planAlerts.slice(0, 12).map((x, i) => (
+                    <span key={x.id}>
+                      <bdi>{x.worker_name}</bdi>
+                      {i < Math.min(planAlerts.length, 12) - 1 ? "," : ""}
+                    </span>
+                  ))}
+                  {planAlerts.length > 12 && <span>+{planAlerts.length - 12}</span>} {t("alertUnwell")}
                 </p>
               )}
               <h3 className="mt-4 text-xs font-bold uppercase tracking-wide text-ink-soft">
@@ -232,7 +348,7 @@ export function Dashboard() {
                 <ul className="mt-2 flex max-h-56 flex-col gap-1.5 overflow-auto" data-testid="checkin-list">
                   {mine.slice(0, 40).map((c) => (
                     <li key={c.id} className="flex items-center justify-between gap-2 rounded-xl bg-sand px-3 py-1.5 text-sm">
-                      <span className="truncate font-semibold">{c.worker_name}</span>
+                      <bdi className="truncate font-semibold">{c.worker_name}</bdi>
                       <span className="flex shrink-0 items-center gap-2">
                         <span className={`rounded-full px-2 py-0.5 text-xs font-bold ${STATUS_CLS[c.status] ?? ""}`}>{t(`st_${c.status}` as Key)}</span>
                         <time className="text-xs text-ink-soft" dateTime={c.created_at}>{fmtTime(c.created_at)}</time>

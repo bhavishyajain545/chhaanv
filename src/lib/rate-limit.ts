@@ -1,9 +1,15 @@
 /**
- * A small fixed-window rate limiter for the two public API routes.
+ * Rate limits for the two public API routes, which proxy the free Open-Meteo service.
  *
- * It lives in the memory of one server instance, so it is a best-effort throttle, not a guarantee:
- * it stops one client (or a script) from spending the shared, free Open-Meteo quota through this
- * app, and caps what the instance as a whole will send upstream. Cached answers do not count.
+ * Only requests that have to go to Open-Meteo are counted: an answer from this server's cache is
+ * always served. Each caller gets a per-minute allowance of such requests, and the whole server
+ * instance a ten-minute allowance, which keeps the shared upstream quota safe.
+ *
+ * The caller is the first address in x-forwarded-for. A browser does not send that header, so for
+ * real visitors it is the address the platform's CDN puts there. A script can set it to anything;
+ * that only lets it spend the instance allowance, it cannot lock out other callers' cached answers,
+ * and old caller entries are evicted, never refused. All of this lives in the memory of one
+ * instance: a best-effort throttle, not a guarantee.
  */
 
 interface Bucket {
@@ -12,7 +18,7 @@ interface Bucket {
 }
 
 const buckets = new Map<string, Bucket>();
-const MAX_BUCKETS = 5000;
+export const MAX_BUCKETS = 5000;
 
 export interface RateResult {
   ok: boolean;
@@ -21,13 +27,21 @@ export interface RateResult {
 }
 
 export function rateLimit(key: string, limit: number, windowMs: number, now: number = Date.now()): RateResult {
-  if (buckets.size >= MAX_BUCKETS) {
-    for (const [k, b] of buckets) if (b.resetAt <= now) buckets.delete(k);
-    // still full of live windows: refuse new keys rather than grow without bound
-    if (buckets.size >= MAX_BUCKETS && !buckets.has(key)) return { ok: false, retryAfter: Math.ceil(windowMs / 1000) };
+  let bucket = buckets.get(key);
+  if (bucket && bucket.resetAt <= now) {
+    buckets.delete(key);
+    bucket = undefined;
   }
-  const bucket = buckets.get(key);
-  if (!bucket || bucket.resetAt <= now) {
+  if (!bucket) {
+    if (buckets.size >= MAX_BUCKETS) {
+      for (const [k, b] of buckets) if (b.resetAt <= now) buckets.delete(k);
+      // still full: evict the oldest entries rather than refuse a new caller
+      while (buckets.size >= MAX_BUCKETS) {
+        const oldest = buckets.keys().next().value;
+        if (oldest === undefined) break;
+        buckets.delete(oldest);
+      }
+    }
     buckets.set(key, { count: 1, resetAt: now + windowMs });
     return { ok: true, retryAfter: 0 };
   }
@@ -43,7 +57,7 @@ export function clientKey(request: Request): string {
   return /^[0-9a-fA-F.:]{3,45}$/.test(first) ? first : "unknown";
 }
 
-/** Limits for one route: per caller per minute, and for the whole instance per ten minutes. */
+/** Limits for one route's upstream requests: per caller per minute, and for the whole instance per ten minutes. */
 export function guard(request: Request, route: string, perMinute: number, perTenMinutesAll: number, now: number = Date.now()): RateResult {
   const mine = rateLimit(`${route}:${clientKey(request)}`, perMinute, 60_000, now);
   if (!mine.ok) return mine;
@@ -53,4 +67,8 @@ export function guard(request: Request, route: string, perMinute: number, perTen
 /** For tests. */
 export function resetRateLimits() {
   buckets.clear();
+}
+
+export function bucketCount(): number {
+  return buckets.size;
 }

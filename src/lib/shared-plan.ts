@@ -1,4 +1,4 @@
-import type { PlanInput, WeatherDay, Workload } from "./heat";
+import { planFromSnapshot, tryBuildPlan, type PlanInput, type SentPlan, type WeatherDay, type Workload } from "./heat";
 
 export interface SharedPlan {
   share_code: string;
@@ -17,6 +17,10 @@ export interface SharedPlan {
   usual_start: number;
   usual_end: number;
   weather: WeatherDay;
+  /** ISO country code of the site, when the place search knew it */
+  country_code: string | null;
+  /** the plan exactly as the supervisor saw and sent it */
+  plan_snapshot: unknown;
 }
 
 const WORKLOADS = ["light", "moderate", "heavy", "very_heavy"];
@@ -56,6 +60,8 @@ export function parseSharedPlan(row: unknown): SharedPlan | null {
     usual_start: n(r.usual_start, 9),
     usual_end: n(r.usual_end, 17),
     weather,
+    country_code: typeof r.country_code === "string" && /^[A-Z]{2}$/.test(r.country_code) ? r.country_code : null,
+    plan_snapshot: r.plan_snapshot ?? null,
   };
 }
 
@@ -75,4 +81,12 @@ export function toPlanInput(p: SharedPlan): PlanInput {
     usualEnd: p.usual_end,
     crewSize: p.crew_size,
   };
+}
+
+/**
+ * The plan the crew should see: the stored snapshot of what the supervisor sent, so a later change
+ * to the heat model cannot change it. Plans saved before snapshots existed are worked out again.
+ */
+export function sentPlanFor(p: SharedPlan): SentPlan | null {
+  return planFromSnapshot(p.plan_snapshot) ?? tryBuildPlan(toPlanInput(p));
 }

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { clientKey, guard, rateLimit, resetRateLimits } from "../../src/lib/rate-limit";
+import { MAX_BUCKETS, bucketCount, clientKey, guard, rateLimit, resetRateLimits } from "../../src/lib/rate-limit";
+import { TtlCache } from "../../src/lib/ttl-cache";
 
 const req = (forwarded?: string) => new Request("https://example.test/api", { headers: forwarded ? { "x-forwarded-for": forwarded } : {} });
 
@@ -33,12 +34,26 @@ describe("rate limit", () => {
     expect(guard(req("198.51.100.4"), "r", 3, 5, t0 + 600_001).ok).toBe(true);
   });
 
-  it("does not grow without bound when flooded with new callers", () => {
+  it("does not grow without bound, and never refuses a new caller because of a flood", () => {
     const t0 = 9_000_000;
     let refused = 0;
     for (let i = 0; i < 6000; i++) if (!rateLimit(`flood-${i}`, 1, 60_000, t0).ok) refused++;
-    expect(refused).toBe(1000); // 5000 live windows are kept; the rest are refused
-    expect(rateLimit("flood-0", 2, 60_000, t0).ok).toBe(true); // a known caller still gets through
-    expect(rateLimit("fresh", 1, 60_000, t0 + 60_001).ok).toBe(true); // and everything clears with time
+    expect(refused).toBe(0); // the oldest entries are evicted instead
+    expect(bucketCount()).toBeLessThanOrEqual(MAX_BUCKETS);
+    expect(rateLimit("fresh", 1, 60_000, t0).ok).toBe(true);
+    expect(rateLimit("flood-5999", 1, 60_000, t0).ok).toBe(false); // a recent caller is still limited
+  });
+});
+
+describe("ttl cache", () => {
+  it("expires entries and keeps at most the newest ones", () => {
+    const c = new TtlCache<number>(3, 1000);
+    c.set("a", 1, 0); c.set("b", 2, 0); c.set("c", 3, 0);
+    expect(c.get("a", 500)).toBe(1);
+    expect(c.get("a", 1000)).toBeUndefined(); // hard expiry
+    c.set("d", 4, 0); c.set("e", 5, 0);
+    expect(c.size).toBeLessThanOrEqual(3);
+    expect(c.get("b", 10)).toBeUndefined(); // the oldest went first
+    expect(c.get("e", 10)).toBe(5);
   });
 });

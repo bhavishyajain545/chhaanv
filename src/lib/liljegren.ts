@@ -69,7 +69,9 @@
  *    multiplies them by zero), so a sun exactly on the horizon cannot produce NaN
  *  - when the original relaxed iteration does not settle within 50 steps (it can fail for
  *    extreme heat and humidity), the same balance equation is solved by bisection instead of
- *    returning the failure value -9999; NaN is returned only if no solution is bracketed
+ *    returning the failure value -9999. Where the balance is undefined at an end of the bracket
+ *    (a negative fourth-root argument at extreme wind), that end is moved in first. NaN is returned
+ *    only if no solution is bracketed
  *  - the original day count is one day ahead in leap years after 2000 (it adds the current
  *    year's leap day twice); this translation uses the true date. The effect on WBGT is a few
  *    hundredths of a degree at most, and the unit tests measure it
@@ -134,7 +136,30 @@ function solveBalance(f: (t: number) => number, guess: number, lo: number, hi: n
   let a = lo;
   let b = hi;
   let ga = f(a) - a;
-  const gb = f(b) - b;
+  let gb = f(b) - b;
+  // The balance can be undefined far from the answer (a negative fourth-root argument at extreme wind).
+  // Move that end in to the edge of where it is defined, found by bisection, so the root stays inside.
+  if (!Number.isFinite(gb) && Number.isFinite(ga)) {
+    let ok = a;
+    let bad = b;
+    for (let i = 0; i < 60 && bad - ok > 1e-6; i++) {
+      const m = 0.5 * (ok + bad);
+      if (Number.isFinite(f(m))) ok = m;
+      else bad = m;
+    }
+    b = ok;
+    gb = f(b) - b;
+  } else if (!Number.isFinite(ga) && Number.isFinite(gb)) {
+    let ok = b;
+    let bad = a;
+    for (let i = 0; i < 60 && ok - bad > 1e-6; i++) {
+      const m = 0.5 * (ok + bad);
+      if (Number.isFinite(f(m))) ok = m;
+      else bad = m;
+    }
+    a = ok;
+    ga = f(a) - a;
+  }
   if (!Number.isFinite(ga) || !Number.isFinite(gb) || ga * gb > 0) return NaN;
   for (let i = 0; i < 60 && b - a > 1e-4; i++) {
     const m = 0.5 * (a + b);
