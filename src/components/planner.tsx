@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { CloudSun, Droplets, History, MapPin, Search, ShieldCheck, Sunrise, Sunset, Timer, TriangleAlert, Users } from "lucide-react";
-import { buildPlan, type PlanInput, type Workload } from "@/lib/heat";
+import { tryBuildPlan, type HourPlan, type PlanInput, type Workload } from "@/lib/heat";
 import { REPLAYS, type ForecastDay, type Place } from "@/lib/weather";
 import { durationLabel, hourLabel } from "@/lib/i18n";
 import { dateLabel } from "@/lib/message";
@@ -16,7 +16,7 @@ type Source = { kind: "replay"; id: string } | { kind: "live"; place: Place; day
 type Live =
   | { status: "idle" }
   | { status: "loading" }
-  | { status: "error" }
+  | { status: "error"; tooMany?: boolean }
   | { status: "ready"; days: ForecastDay[] };
 
 const WORKLOADS: Workload[] = ["light", "moderate", "heavy", "very_heavy"];
@@ -56,7 +56,7 @@ export function Planner() {
   const [live, setLive] = useState<Live>({ status: "idle" });
   const [query, setQuery] = useState("");
   const [places, setPlaces] = useState<Place[] | null>(null);
-  const [searchState, setSearchState] = useState<"idle" | "loading" | "error">("idle");
+  const [searchState, setSearchState] = useState<"idle" | "loading" | "error" | "busy">("idle");
   const [workload, setWorkload] = useState<Workload>("moderate");
   const [crewText, setCrewText] = useState("12");
   const crewSize = Math.min(500, Math.max(1, Math.round(Number(crewText)) || 1));
@@ -80,13 +80,13 @@ export function Planner() {
     const timer = setTimeout(() => {
       setSearchState("loading");
       fetch(`/api/places?q=${encodeURIComponent(q)}`, { signal: ctrl.signal })
-        .then((r) => (r.ok ? r.json() : Promise.reject(new Error("search"))))
+        .then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.status === 429 ? "busy" : "search"))))
         .then((body: { places: Place[] }) => {
           setPlaces(body.places ?? []);
           setSearchState("idle");
         })
         .catch((e: unknown) => {
-          if ((e as Error).name !== "AbortError") setSearchState("error");
+          if ((e as Error).name !== "AbortError") setSearchState((e as Error).message === "busy" ? "busy" : "error");
         });
     }, 300);
     return () => {
@@ -102,14 +102,14 @@ export function Planner() {
     setPlaces(null);
     setQuery("");
     fetch(`/api/weather?lat=${place.lat.toFixed(2)}&lon=${place.lon.toFixed(2)}`)
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error("weather"))))
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.status === 429 ? "busy" : "weather"))))
       .then((body: { days: ForecastDay[] }) => {
         if (id !== reqId.current) return;
         if (!body.days?.length) return setLive({ status: "error" });
         setLive({ status: "ready", days: body.days });
       })
-      .catch(() => {
-        if (id === reqId.current) setLive({ status: "error" });
+      .catch((e: unknown) => {
+        if (id === reqId.current) setLive({ status: "error", tooMany: (e as Error).message === "busy" });
       });
   }
 
@@ -122,9 +122,12 @@ export function Planner() {
 
   const input: PlanInput | null = useMemo(
     () =>
-      weather
+      weather && date
         ? {
             weather,
+            lat: place.lat,
+            lon: place.lon,
+            date,
             workload,
             inShade,
             acclimatised: !newWorkers,
@@ -136,9 +139,9 @@ export function Planner() {
             crewSize,
           }
         : null,
-    [weather, workload, inShade, newWorkers, hoursNeeded, earliest, latest, usualStart, usualEnd, crewSize],
+    [weather, place.lat, place.lon, date, workload, inShade, newWorkers, hoursNeeded, earliest, latest, usualStart, usualEnd, crewSize],
   );
-  const plan = useMemo(() => (input ? buildPlan(input) : null), [input]);
+  const plan = useMemo(() => (input ? tryBuildPlan(input) : null), [input]);
 
   const stat = (icon: React.ReactNode, label: string, value: string, sub?: string) => (
     <div className="rounded-2xl bg-sand px-4 py-3">
@@ -205,6 +208,7 @@ export function Planner() {
             </label>
             {searchState === "loading" && <p className="mt-2 text-sm text-ink-soft">{t("searching")}</p>}
             {searchState === "error" && <p role="alert" className="mt-2 text-sm text-stop">{t("searchFailed")}</p>}
+            {searchState === "busy" && <p role="alert" className="mt-2 text-sm text-stop">{t("tooMany")}</p>}
             {places && searchState === "idle" && query.trim().length >= 2 && (
               <ul className="mt-2 overflow-hidden rounded-xl border border-line" data-testid="place-results">
                 {places.length === 0 && <li className="px-3 py-2 text-sm text-ink-soft">{t("noPlaces")}</li>}
@@ -234,7 +238,7 @@ export function Planner() {
                 {live.status === "loading" && <p className="mt-1 text-sm text-ink-soft">{t("loadingForecast")}</p>}
                 {live.status === "error" && (
                   <p role="alert" className="mt-1 text-sm text-stop">
-                    {t("forecastFailed")}{" "}
+                    {t(live.tooMany ? "tooMany" : "forecastFailed")}{" "}
                     <button type="button" className="font-bold underline" onClick={() => loadForecast(source.place)}>
                       {t("retry")}
                     </button>
@@ -361,7 +365,7 @@ export function Planner() {
         <div className="flex min-w-0 flex-col gap-6">
           {!plan || !input ? (
             <section className={`${card} flex min-h-64 items-center justify-center text-ink-soft`} aria-live="polite">
-              {live.status === "error" ? t("forecastFailed") : t("loadingForecast")}
+              {live.status === "error" ? t(live.tooMany ? "tooMany" : "forecastFailed") : input ? t("planFailed") : t("loadingForecast")}
             </section>
           ) : (
             <>
@@ -441,6 +445,7 @@ export function Planner() {
                     <div className="mt-2">
                       <HourChart plan={plan} selected={selected} onSelect={setSelected} />
                     </div>
+                    <HourDetail hour={plan.hours[selected ?? plan.peakHour]} />
                   </div>
                 </div>
               </section>
@@ -487,6 +492,22 @@ export function Planner() {
         </div>
       </div>
     </div>
+  );
+}
+
+/** The numbers behind one hour: what the model estimated and what it allows. */
+function HourDetail({ hour }: { hour: HourPlan }) {
+  const { lang, t } = useLang();
+  return (
+    <p className="mt-3 rounded-xl bg-sand px-3 py-2 text-sm text-ink-soft" data-testid="hour-detail">
+      <span className="font-bold text-ink">{hourLabel(lang, hour.hour)}</span>
+      {" · "}
+      {t("wbgt")} <span className="font-bold" style={{ color: BAND_COLOR[hour.band] }}>{hour.wbgt.toFixed(1)}°C</span>
+      {" · "}
+      {t("globe")} {hour.tg.toFixed(1)}°C · {t("wetBulb")} {hour.tnwb.toFixed(1)}°C
+      {" · "}
+      {hour.safeWorkMin === 0 ? t("stopWork") : `${hour.safeWorkMin} ${t("work")} / ${60 - hour.safeWorkMin} ${t("rest")}`}
+    </p>
   );
 }
 

@@ -35,13 +35,17 @@ test.describe("planner", () => {
     await page.goto("/");
     await expect(page.getByRole("heading", { level: 1 })).toContainText("shade of the clock");
     const blocks = page.getByTestId("plan-blocks");
-    await expect(blocks).toContainText("5 am – 7 am");
-    await expect(blocks).toContainText("Long break: 7 am – 6 pm");
-    await expect(blocks).toContainText("6 pm – 9 pm");
-    await expect(page.getByTestId("hero-usual-over")).toHaveText("88");
-    await expect(page.getByTestId("usual-unsafe")).toHaveText("7 h 20 min");
-    await expect(page.getByTestId("shortfall")).toContainText("19 workers instead of 12");
-    await expect(page.getByTestId("crew-message")).toContainText("काम: सुबह 5 बजे से सुबह 7 बजे तक");
+    await expect(blocks).toContainText("5 am – 8 am");
+    await expect(blocks).toContainText("Long break: 8 am – 4 pm");
+    await expect(blocks).toContainText("4 pm – 9 pm");
+    await expect(page.getByTestId("hero-usual-over")).toHaveText("78");
+    await expect(page.getByTestId("usual-unsafe")).toHaveText("6 h 30 min");
+    await expect(page.getByTestId("shortfall")).toHaveCount(0); // split around the heat, the 7-hour job fits
+    await expect(page.getByTestId("crew-message")).toContainText("काम: सुबह 5 बजे से सुबह 8 बजे तक");
+    // the numbers behind the hottest hour are on the page: WBGT, globe and natural wet-bulb temperatures
+    await expect(page.getByTestId("hour-detail")).toContainText("11 am");
+    await expect(page.getByTestId("hour-detail")).toContainText("33.5°C");
+    await expect(page.getByTestId("hour-detail")).toContainText("globe 57.3°C");
     expect(errors).toEqual([]);
   });
 
@@ -49,27 +53,33 @@ test.describe("planner", () => {
     await page.goto("/");
     const hero = page.getByTestId("hero-usual-over");
     const workers = page.getByRole("spinbutton", { name: "Workers" });
-    await expect(hero).toHaveText("88");
+    await expect(hero).toHaveText("78");
     await workers.fill("20");
-    await expect(hero).toHaveText("146.7");
+    await expect(hero).toHaveText("130");
     await workers.fill(""); // the field can be emptied while typing; the plan falls back to one worker
-    await expect(hero).toHaveText("7.3");
+    await expect(hero).toHaveText("6.5");
     await workers.fill("5");
     await expect(workers).toHaveValue("5");
     await workers.fill("12");
     await page.getByText("Work is under shade").click();
-    await expect(hero).toHaveText("42"); // shade halves the time over the limit
-    await expect(page.getByTestId("plan-blocks")).toContainText("5 am – 10 am");
-    await expect(page.getByTestId("shortfall")).toHaveCount(0); // and the whole job now fits
+    await expect(hero).toHaveText("18"); // under shade, most of the usual shift is within the limit
+    await expect(page.getByTestId("shortfall")).toHaveCount(0);
     await page.getByText("Light", { exact: true }).click();
     const light = Number((await hero.count()) ? await hero.innerText() : "0");
-    expect(light).toBeLessThan(42);
+    expect(light).toBeLessThan(18);
+    // heavy work in open sun on the same day does not fit: the app says how many workers would finish it
+    await page.getByText("Work is under shade").click();
+    await page.getByText("Heavy", { exact: true }).click();
+    await expect(page.getByTestId("shortfall")).toContainText("16 workers instead of 12");
   });
 
-  test("very heavy work on the humid replay day says so honestly instead of inventing hours", async ({ page }) => {
+  test("the humid coast: the job does not fit, and with new workers there is no plan at all", async ({ page }) => {
     await page.goto("/");
+    await page.getByRole("button", { name: /Kolkata/ }).click();
+    await expect(page.getByTestId("plan-blocks")).toContainText("4 pm – 9 pm");
+    await expect(page.getByTestId("shortfall")).toContainText("21 workers instead of 12");
     await page.getByRole("button", { name: /Chennai/ }).click();
-    await page.getByText("Very heavy", { exact: true }).click();
+    await expect(page.getByTestId("shortfall")).toContainText("20 workers instead of 12");
     await page.getByText("Crew includes new workers").click();
     await expect(page.getByTestId("plan-result")).toContainText("No safe working hours in this window");
     await expect(page.getByTestId("plan-blocks")).toHaveCount(0);
@@ -89,10 +99,10 @@ test.describe("planner", () => {
   test("English message can be copied to WhatsApp link", async ({ page }) => {
     await page.goto("/");
     await page.getByRole("group", { name: "Message language" }).getByRole("button", { name: "English" }).click();
-    await expect(page.getByTestId("crew-message")).toContainText("Work: 5 am to 7 am");
+    await expect(page.getByTestId("crew-message")).toContainText("Work: 5 am to 8 am");
     const href = await page.getByRole("link", { name: "Share on WhatsApp" }).getAttribute("href");
     expect(href).toContain("https://wa.me/?text=");
-    expect(decodeURIComponent(href!.split("text=")[1])).toContain("Break: 7 am to 6 pm");
+    expect(decodeURIComponent(href!.split("text=")[1])).toContain("Break: 8 am to 4 pm");
   });
 
   test("no horizontal overflow on a small phone", async ({ page }) => {
@@ -123,8 +133,23 @@ test.describe("weather API", () => {
     expect(body.days.map((d: { offset: number }) => d.offset)).toEqual(body.days.map((_: unknown, i: number) => i)); // today, tomorrow, ...
     for (const d of body.days) {
       expect(d.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
-      for (const k of ["t", "rh", "tw", "sr", "ws"]) expect(d.weather[k]).toHaveLength(24);
+      for (const k of ["t", "rh", "tw", "sr", "ws", "p"]) expect(d.weather[k]).toHaveLength(24);
+      expect(d.weather.off).toBe(19800); // Jaipur is UTC+5:30; the heat model needs it for the sun's position
     }
+  });
+
+  test("a caller who hammers the API is slowed down, others are not", async ({ request }) => {
+    const hammer = { "x-forwarded-for": "203.0.113.77" };
+    const statuses: number[] = [];
+    for (let i = 0; i < 45; i++) statuses.push((await request.get("/api/places?q=Pune", { headers: hammer })).status());
+    expect(statuses.slice(0, 40).every((s) => s === 200 || s === 502)).toBe(true);
+    expect(statuses.slice(40)).toEqual([429, 429, 429, 429, 429]);
+    const refused = await request.get("/api/places?q=Pune", { headers: hammer });
+    expect(Number(refused.headers()["retry-after"])).toBeGreaterThan(0);
+    expect((await request.get("/api/places?q=Pune", { headers: { "x-forwarded-for": "203.0.113.78" } })).status()).not.toBe(429);
+    const w: number[] = [];
+    for (let i = 0; i < 22; i++) w.push((await request.get("/api/weather?lat=18.52&lon=73.86", { headers: { "x-forwarded-for": "203.0.113.79" } })).status());
+    expect(w.slice(20)).toEqual([429, 429]);
   });
 
   test("place search ignores too-short and too-long queries", async ({ request }) => {
@@ -151,7 +176,8 @@ test.describe("crew page", () => {
     const errors = watchErrors(page);
     await page.goto(DEMO);
     await expect(page.getByRole("heading", { level: 1 })).toContainText("Demo site");
-    await expect(page.getByTestId("crew-blocks")).toContainText("सुबह 5 बजे – सुबह 7 बजे");
+    await expect(page.getByTestId("crew-blocks")).toContainText("सुबह 5 बजे – सुबह 8 बजे");
+    await expect(page.getByTestId("crew-blocks")).toContainText("शाम 4 बजे – रात 9 बजे");
     // the demo plan is for a day in 2024: it must say so, and must not give "right now" advice
     await expect(page.getByTestId("not-today")).toContainText("आज का नहीं");
     await expect(page.getByTestId("crew-now")).toHaveCount(0);
@@ -293,7 +319,7 @@ test.describe("data access rules, straight at the Data API", () => {
   test("the shared plan exposes no owner or internal id, and only by exact code", async () => {
     const { data } = await anon().rpc("get_shared_plan", { p_code: "demo-delhi-heatwave" });
     expect(Object.keys(data).sort()).toEqual(
-      ["acclimatised", "crew_size", "earliest", "in_shade", "latest", "place_name", "plan_date", "share_code", "site_name", "target_minutes", "usual_end", "usual_start", "weather", "workload"],
+      ["acclimatised", "crew_size", "earliest", "in_shade", "lat", "latest", "lon", "place_name", "plan_date", "share_code", "site_name", "target_minutes", "usual_end", "usual_start", "weather", "workload"],
     );
     for (const code of ["demo-delhi", "demo-delhi-heatwave%", "%", "", "DEMO-DELHI-HEATWAVE", "' or 1=1 --"]) {
       expect((await anon().rpc("get_shared_plan", { p_code: code })).data, code).toBeNull();

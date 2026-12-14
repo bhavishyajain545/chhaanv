@@ -66,17 +66,17 @@ def s_plan(page, need):
 
 def s_inputs(page, need):
     scroll_to(page, "#crew-h", 110)
-    page.get_by_text("Work is under shade").click()
-    page.wait_for_timeout(1200)
+    page.get_by_text("Heavy", exact=True).click()
+    page.wait_for_timeout(1000)
     scroll_to(page, "[data-testid=plan-result]")
-    page.wait_for_timeout(3200)
+    page.wait_for_timeout(4200)
     scroll_to(page, "#crew-h", 110)
-    page.get_by_text("Work is under shade").click()
+    page.get_by_text("Moderate", exact=True).click()
     scroll_to(page, "#place-h", 110)
-    page.get_by_role("button", name="Chennai").click()
+    page.get_by_role("button", name="Kolkata").click()
     page.wait_for_timeout(800)
     scroll_to(page, "[data-testid=plan-result]")
-    page.wait_for_timeout(2500)
+    page.wait_for_timeout(4200)
 
 
 def s_live(page, need):
@@ -144,15 +144,16 @@ def s_close(page, need):
 
 SCENES = [
     ("intro", s_intro,
-     "On the twenty-ninth of May 2024, New Delhi reached forty-five point seven degrees. A road crew on the usual nine to five shift "
-     "spent more than seven hours of that day working above the occupational heat limit. This is Chhaanv, the Hindi word for shade. "
+     "On the twenty-ninth of May 2024, New Delhi reached forty-five point seven degrees. For a road crew on the usual nine to five shift, "
+     "more than six hours of that day were above the occupational heat limit. This is Chhaanv, the Hindi word for shade. "
      "I built it for the A W S Amplify Your Ideas competition, in the social good category."),
     ("plan", s_plan,
-     "Chhaanv reads the hourly forecast, estimates wet bulb globe temperature for every hour, and applies the NIOSH limit for the kind of work. "
-     "In open sun, the answer for this crew is hard: work five to seven in the morning, stop, and come back at six in the evening. "
-     "And it stays honest. That is only four and a half hours of safe work, so it says: bring nineteen workers, not twelve."),
+     "Chhaanv reads the hourly forecast and estimates heat stress with the model behind the O S H A heat calculator. Then it applies the NIOSH limit for the kind of work. "
+     "The answer for this crew: work five to eight in the morning, stop, and come back from four to nine in the evening. "
+     "The same seven hours of work, with none of it over the limit. Every hour gets its own work and rest minutes."),
     ("inputs", s_inputs,
-     "Or do the cheaper thing. Put a tarpaulin over the work, and the whole seven hour job fits. Switch to Chennai's humid coast, and even the evening needs long rests."),
+     "And it stays honest. Heavier work on the same day does not fit, so it says: bring sixteen workers, not twelve. "
+     "On a humid day in Kolkata only the evening is safe: twenty-one workers, or split the job."),
     ("live", s_live,
      "For real use, search any town and get a live forecast for today, tomorrow and the day after."),
     ("share", s_share,
@@ -165,7 +166,8 @@ SCENES = [
      "Her supervisor sees the alert within seconds."),
     ("close", s_close,
      "Everything runs on the new A W S Amplify: Next J S hosting, managed Postgres with row level security, sign-in, and the data A P I. "
-     "One config file, one migration, built with the Amplify skill from the Agent Toolkit, on the free Basic plan. Zero dollars a month. "
+     "The heat model is tested against thirty-four results from O S H A's own calculator. "
+     "It was built with the Amplify skill from the Agent Toolkit, on the free Basic plan. Zero dollars a month. "
      "Chhaanv. The same day's work, moved into the shade of the clock."),
 ]
 

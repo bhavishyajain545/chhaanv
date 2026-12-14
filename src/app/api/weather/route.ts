@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
+import { guard } from "@/lib/rate-limit";
 import { splitDays } from "@/lib/weather";
 
-const HOURLY = "temperature_2m,relative_humidity_2m,wet_bulb_temperature_2m,shortwave_radiation,wind_speed_10m";
+const HOURLY = "temperature_2m,relative_humidity_2m,wet_bulb_temperature_2m,shortwave_radiation,wind_speed_10m,surface_pressure";
 
 const NUMBER = /^-?\d{1,3}(\.\d+)?$/;
 
@@ -16,6 +17,10 @@ export async function GET(request: Request) {
   ) {
     return NextResponse.json({ error: "bad_coordinates" }, { status: 400 });
   }
+  const allowed = guard(request, "weather", 20, 600);
+  if (!allowed.ok) {
+    return NextResponse.json({ error: "too_many_requests" }, { status: 429, headers: { "Retry-After": String(allowed.retryAfter) } });
+  }
   const upstream =
     `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(2)}&longitude=${lon.toFixed(2)}` +
     `&hourly=${HOURLY}&timezone=auto&forecast_days=4`;
@@ -28,7 +33,7 @@ export async function GET(request: Request) {
     const offsetSeconds = typeof body.utc_offset_seconds === "number" ? body.utc_offset_seconds : 0;
     const todayThere = new Date(Date.now() + offsetSeconds * 1000).toISOString().slice(0, 10);
     const dayNumber = (iso: string) => Math.round(Date.parse(`${iso}T00:00:00Z`) / 86_400_000);
-    const days = splitDays(body.hourly)
+    const days = splitDays(body.hourly, offsetSeconds)
       .map((d) => ({ ...d, offset: dayNumber(d.date) - dayNumber(todayThere) }))
       .filter((d) => d.offset >= 0 && d.offset <= 2);
     if (days.length === 0) return NextResponse.json({ error: "weather_incomplete" }, { status: 502 });

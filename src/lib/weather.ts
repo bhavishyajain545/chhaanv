@@ -25,12 +25,17 @@ interface OpenMeteoHourly {
   wet_bulb_temperature_2m: (number | null)[];
   shortwave_radiation: (number | null)[];
   wind_speed_10m: (number | null)[];
+  surface_pressure?: (number | null)[];
 }
 
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
-/** Split an Open-Meteo hourly block into complete local days. Days with gaps are dropped. */
-export function splitDays(hourly: OpenMeteoHourly): ForecastDay[] {
+/**
+ * Split an Open-Meteo hourly block into complete local days. Days with gaps are dropped.
+ * `utcOffsetSeconds` is the place's offset as Open-Meteo reports it; it travels with each day
+ * because the heat model needs it for the position of the sun.
+ */
+export function splitDays(hourly: OpenMeteoHourly, utcOffsetSeconds?: number): ForecastDay[] {
   const out: ForecastDay[] = [];
   if (!hourly || !Array.isArray(hourly.time)) return out;
   for (let i = 0; i + 24 <= hourly.time.length; i += 24) {
@@ -44,7 +49,12 @@ export function splitDays(hourly: OpenMeteoHourly): ForecastDay[] {
     const ws = take(hourly.wind_speed_10m);
     const all = [t, rh, tw, sr, ws];
     if (all.some((a) => a.length !== 24 || a.some((v) => v === null))) continue;
-    out.push({ date, weather: { t, rh, tw, sr, ws } as WeatherDay });
+    const weather = { t, rh, tw, sr, ws } as WeatherDay;
+    // pressure is optional: the model falls back to a standard value for a day without it
+    const p = take(hourly.surface_pressure);
+    if (p.length === 24 && p.every((v) => v !== null && v > 300 && v < 1100)) weather.p = p as number[];
+    if (typeof utcOffsetSeconds === "number" && Number.isFinite(utcOffsetSeconds) && Math.abs(utcOffsetSeconds) <= 14 * 3600) weather.off = utcOffsetSeconds;
+    out.push({ date, weather });
   }
   return out;
 }
@@ -57,7 +67,7 @@ export interface Replay {
   weather: WeatherDay;
 }
 
-const replayDay = (d: { hourly: OpenMeteoHourly }) => splitDays(d.hourly)[0];
+const replayDay = (d: { hourly: OpenMeteoHourly; utc_offset_seconds: number }) => splitDays(d.hourly, d.utc_offset_seconds)[0];
 
 /** Real heat-wave days (Open-Meteo historical archive, ERA5-based reanalysis, CC BY 4.0). */
 export const REPLAYS: Replay[] = [

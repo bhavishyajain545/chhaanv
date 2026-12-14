@@ -4,6 +4,8 @@ export interface SharedPlan {
   share_code: string;
   site_name: string;
   place_name: string;
+  lat: number;
+  lon: number;
   plan_date: string;
   workload: Workload;
   crew_size: number;
@@ -27,13 +29,23 @@ export function parseSharedPlan(row: unknown): SharedPlan | null {
   const w = r.weather as Record<string, unknown> | null;
   if (!w || typeof w !== "object") return null;
   if (![w.t, w.rh, w.tw, w.sr, w.ws].every(isSeries)) return null;
+  if (w.p !== undefined && !isSeries(w.p)) return null;
   if (typeof r.workload !== "string" || !WORKLOADS.includes(r.workload)) return null;
   const n = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? v : d);
+  const lat = n(r.lat, NaN);
+  const lon = n(r.lon, NaN);
+  const date = String(r.plan_date ?? "").slice(0, 10);
+  if (!(Math.abs(lat) <= 90) || !(Math.abs(lon) <= 180) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+  const weather: WeatherDay = { t: w.t, rh: w.rh, tw: w.tw, sr: w.sr, ws: w.ws } as WeatherDay;
+  if (w.p !== undefined) weather.p = w.p as number[];
+  if (typeof w.off === "number" && Number.isFinite(w.off)) weather.off = w.off;
   return {
     share_code: String(r.share_code ?? ""),
     site_name: String(r.site_name ?? ""),
     place_name: String(r.place_name ?? ""),
-    plan_date: String(r.plan_date ?? "").slice(0, 10),
+    lat,
+    lon,
+    plan_date: date,
     workload: r.workload as Workload,
     crew_size: n(r.crew_size, 1),
     in_shade: r.in_shade === true,
@@ -43,13 +55,16 @@ export function parseSharedPlan(row: unknown): SharedPlan | null {
     latest: n(r.latest, 21),
     usual_start: n(r.usual_start, 9),
     usual_end: n(r.usual_end, 17),
-    weather: w as unknown as WeatherDay,
+    weather,
   };
 }
 
 export function toPlanInput(p: SharedPlan): PlanInput {
   return {
     weather: p.weather,
+    lat: p.lat,
+    lon: p.lon,
+    date: p.plan_date,
     workload: p.workload,
     inShade: p.in_shade,
     acclimatised: p.acclimatised,

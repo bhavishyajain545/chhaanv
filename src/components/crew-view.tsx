@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Droplets, HeartPulse, Phone, Square, ThumbsUp, TriangleAlert, Volume2, Hand } from "lucide-react";
-import { buildPlan } from "@/lib/heat";
+import { tryBuildPlan } from "@/lib/heat";
 import { backend, backendConfigured } from "@/lib/backend";
 import { hourLabel, type Key } from "@/lib/i18n";
 import { crewSpeech, dateLabel } from "@/lib/message";
@@ -91,7 +91,7 @@ export function CrewView({ code }: { code: string }) {
   }, [code, refreshCounts]);
 
   const shared = load.status === "ready" ? load.plan : null;
-  const plan = useMemo(() => (shared ? buildPlan(toPlanInput(shared)) : null), [shared]);
+  const plan = useMemo(() => (shared ? tryBuildPlan(toPlanInput(shared)) : null), [shared]);
 
   async function send(status: Status) {
     const clean = name.trim();

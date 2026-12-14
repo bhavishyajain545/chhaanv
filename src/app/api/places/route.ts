@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { guard } from "@/lib/rate-limit";
 
 interface GeoResult {
   name?: unknown;
@@ -12,6 +13,10 @@ interface GeoResult {
 export async function GET(request: Request) {
   const q = (new URL(request.url).searchParams.get("q") ?? "").trim();
   if (q.length < 2 || q.length > 60) return NextResponse.json({ places: [] });
+  const allowed = guard(request, "places", 40, 1200);
+  if (!allowed.ok) {
+    return NextResponse.json({ error: "too_many_requests" }, { status: 429, headers: { "Retry-After": String(allowed.retryAfter) } });
+  }
   const upstream = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(q)}&count=6&language=en&format=json`;
   try {
     const res = await fetch(upstream, { next: { revalidate: 86400 }, signal: AbortSignal.timeout(8000) });

@@ -1,27 +1,36 @@
 /**
  * Heat engine: turns an hourly weather day into a work/rest plan.
  *
- * Method (all public-domain sources, see /method):
- *  - Outdoor WBGT = 0.7·Tnwb + 0.2·Tg + 0.1·Ta   (ISO 7243). In shade, Tg ≈ Ta.
- *  - Tnwb (natural wet-bulb) is the forecast's psychrometric wet-bulb temperature plus a
- *    safety allowance of up to 2 °C in strong sun and still air (it runs warmer than the
- *    psychrometric value there); the allowance halves in wind above 3 m/s.
- *  - Tg (globe) is estimated from air temperature, humidity and solar radiation.
- *  - Each working hour h→h+1 is judged on the hotter of its two ends, and on the solar
- *    radiation averaged over that hour, so a fast-warming morning is not under-rated.
- *  - Limits are the NIOSH (2016) Recommended Exposure/Alert Limits:
- *      REL = 56.7 − 11.5·log10(M)   acclimatised workers
- *      RAL = 59.9 − 14.1·log10(M)   new / unacclimatised workers
- *    where M is the hourly time-weighted metabolic rate in watts.
- *  - The largest share of an hour a crew may work is the share that keeps the
- *    time-weighted M under the limit for that hour's WBGT.
+ * Method and sources (details and citations on the /impact page and in the README):
  *
- * WBGT here is an estimate from forecast data, not a measurement on site.
+ *  1. Heat stress for each working hour is the outdoor wet-bulb globe temperature,
+ *       WBGT = 0.7·Tnwb + 0.2·Tg + 0.1·Ta                                    (ISO 7243)
+ *     with the natural wet-bulb (Tnwb) and globe (Tg) temperatures computed from air
+ *     temperature, humidity, wind, pressure and solar radiation by the heat- and mass-balance
+ *     model of Liljegren et al. (2008), the model behind the US OSHA outdoor WBGT calculator.
+ *     The translation of that model is in ./liljegren.ts.
+ *
+ *  2. The limit is the NIOSH (2016) recommended limit, a function of the metabolic rate M in
+ *     watts, both as one-hour time-weighted averages:
+ *       REL = 56.7 − 11.5·log10(M)   acclimatised workers   (the same curve as the ACGIH TLV)
+ *       RAL = 59.9 − 14.1·log10(M)   unacclimatised workers (the same curve as the ACGIH action limit)
+ *
+ *  3. Resting lowers the hour's average metabolic rate. The safe work minutes in an hour are
+ *     the most minutes of work for which the time-weighted average of the work rate and the
+ *     resting rate stays under the limit at that hour's WBGT.
+ *
+ * Everything here is an estimate from forecast data, not a measurement on site, and the limits
+ * are for healthy, hydrated adults in ordinary single-layer work clothes.
  */
+
+import { CZA_MIN, SOLAR_CONST, directFraction, estWindSpeed, solarPosition, solveWbgt, stabilityClass } from "./liljegren";
 
 export type Workload = "light" | "moderate" | "heavy" | "very_heavy";
 
-/** Metabolic rates in watts (NIOSH 2016, Table 8-1 categories). */
+/**
+ * Representative metabolic rates in watts for a 70 kg worker, by work category
+ * (the ACGIH categories that the NIOSH and ACGIH limits are used with).
+ */
 export const METABOLIC_W: Record<Workload | "rest", number> = {
   rest: 115,
   light: 180,
@@ -34,15 +43,24 @@ export type Band = "safe" | "caution" | "high" | "stop";
 
 export interface WeatherDay {
   /** 24 hourly values, local time, index = hour of day */
-  t: number[]; // air temperature °C
-  rh: number[]; // relative humidity %
-  tw: number[]; // wet-bulb temperature °C
-  sr: number[]; // shortwave radiation W/m²
-  ws: number[]; // wind speed km/h
+  t: number[]; // air temperature at 2 m, °C
+  rh: number[]; // relative humidity, %
+  tw: number[]; // the forecast's own wet-bulb temperature, °C (kept for cross-checks; the model computes its own)
+  sr: number[]; // shortwave radiation, W/m², mean of the hour that ends at the index
+  ws: number[]; // wind speed at 10 m, km/h
+  /** surface pressure, hPa. 1005 is assumed when absent. */
+  p?: number[];
+  /** the place's UTC offset in seconds. Estimated from the longitude when absent. */
+  off?: number;
 }
 
 export interface PlanInput {
   weather: WeatherDay;
+  /** where and when: needed for the position of the sun */
+  lat: number;
+  lon: number;
+  /** local calendar date of the plan, YYYY-MM-DD */
+  date: string;
   workload: Workload;
   inShade: boolean;
   acclimatised: boolean;
@@ -60,7 +78,11 @@ export interface PlanInput {
 
 export interface HourPlan {
   hour: number;
+  /** estimated WBGT for the hour that starts at `hour`, °C */
   wbgt: number;
+  /** estimated globe and natural wet-bulb temperatures behind it, °C */
+  tg: number;
+  tnwb: number;
   /** minutes of safe work in this hour (0-60, steps of 5; under 15 is given as 0 = stop) */
   safeWorkMin: number;
   /** the same before the "under 15 minutes means stop" rule, used to count time over the limit */
@@ -107,50 +129,99 @@ export interface Plan {
 const round1 = (n: number) => Math.round(n * 10) / 10;
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
 
-/**
- * Globe temperature estimate (°C) in full sun.
- * Regression of Hajizadeh et al. (2017) on air temperature, humidity and solar
- * radiation, faded in with radiation so that it equals air temperature at night.
- */
-export function estimateGlobeTemp(ta: number, rh: number, sr: number): number {
-  if (!(sr > 0)) return ta;
-  const regression = 0.01498 * sr + 1.184 * ta - 0.0789 * rh - 2.739;
-  const sun = clamp(sr / 150, 0, 1);
-  return Math.max(ta, ta + (regression - ta) * sun);
+/** Pressure assumed when the weather day carries none, hPa. */
+export const DEFAULT_PRESSURE = 1005;
+
+/** The UTC offset to use for a weather day: its own, or the nearest half hour of solar time for the longitude. */
+export function utcOffsetSeconds(w: WeatherDay, lon: number): number {
+  if (typeof w.off === "number" && Number.isFinite(w.off) && Math.abs(w.off) <= 14 * 3600) return w.off;
+  return (Math.round((lon / 15) * 2) / 2) * 3600;
+}
+
+export interface HourEstimate {
+  /** one-hour average conditions used */
+  tair: number;
+  rh: number;
+  pres: number;
+  /** wind at 2 m, m/s */
+  wind2m: number;
+  /** irradiance used, W/m² (0 in shade) */
+  solar: number;
+  fdir: number;
+  /** mean cosine of the zenith angle over the sunlit part of the hour */
+  cza: number;
+  tg: number;
+  tnwb: number;
+  tpsy: number;
+  wbgt: number;
+}
+
+export interface Place {
+  lat: number;
+  lon: number;
+  /** YYYY-MM-DD, local */
+  date: string;
 }
 
 /**
- * Allowance (°C) added to the psychrometric wet-bulb temperature to stand in for the natural
- * wet-bulb temperature: up to 2 °C in strong sun with still air, half of that in wind above
- * 3 m/s, nothing in shade or at night. A deliberate safety margin, not a published formula.
+ * WBGT for the working hour h → h+1, as a one-hour average (the limits are one-hour averages).
+ *
+ * How hourly forecast data is fed to the model, which was written for minute-by-minute readings:
+ *  - temperature, humidity, wind and pressure are the mean of the readings at the two ends of the hour;
+ *  - solar radiation is the forecast's mean for that hour;
+ *  - the sun's position is taken at six instants in the hour. The mean of the cosine of the zenith
+ *    angle (zero while the sun is down) sets the top-of-atmosphere irradiance for the direct/diffuse
+ *    split; the mean over the sunlit instants sets the direction of the direct beam. A single
+ *    mid-hour position would misplace a low sun at sunrise and sunset;
+ *  - wind at 10 m is brought down to 2 m with the program's own stability classes, using the urban
+ *    profile and, at night, a stable atmosphere;
+ *  - in shade the irradiance is zero while the sun is up (the OSHA calculator's convention). Because a
+ *    canopy replaces the cold sky, the shaded globe is not allowed to fall below air temperature, nor
+ *    the wick below the psychrometric wet-bulb temperature. At night shade changes nothing.
  */
-export function naturalWetBulbAllowance(sr: number, windKmh: number, inShade: boolean): number {
-  if (inShade || !(sr > 0)) return 0;
-  const sun = clamp(sr / 800, 0, 1);
-  const v = Math.max(0, windKmh) / 3.6; // m/s
-  const still = clamp(1 - (v - 1) / 4, 0.5, 1); // 1 up to 1 m/s, 0.5 from 3 m/s
-  return 2 * sun * still;
-}
-
-export function estimateWbgt(ta: number, rh: number, tw: number, sr: number, inShade: boolean, windKmh = 10): number {
-  const tg = inShade ? ta : estimateGlobeTemp(ta, rh, sr);
-  const tnwb = tw + naturalWetBulbAllowance(sr, windKmh, inShade);
-  return round1(0.7 * tnwb + 0.2 * tg + 0.1 * ta);
-}
-
-/** Weather for the working hour h→h+1: the hotter end for temperature, the hour's own mean radiation. */
-export function hourConditions(w: WeatherDay, h: number) {
+export function estimateHour(w: WeatherDay, h: number, place: Place, inShade: boolean): HourEstimate {
   const n = Math.min(h + 1, 23);
-  return {
-    t: Math.max(w.t[h], w.t[n]),
-    tw: Math.max(w.tw[h], w.tw[n]),
-    rh: Math.min(w.rh[h], w.rh[n]),
-    sr: w.sr[n], // Open-Meteo radiation at n is the mean of the hour that ends at n
-    ws: Math.min(w.ws[h], w.ws[n]),
-  };
+  const mean = (a: number[]) => 0.5 * (a[h] + a[n]);
+  const tair = clamp(mean(w.t), -60, 60);
+  const rh = clamp(mean(w.rh), 1, 100);
+  const wind10 = Math.max(0, mean(w.ws)) / 3.6;
+  const pres = w.p ? clamp(mean(w.p), 300, 1100) : DEFAULT_PRESSURE;
+  const solarMean = Math.max(0, w.sr[n]);
+
+  const [year, month, day] = place.date.split("-").map(Number);
+  const startUtc = Date.UTC(year, month - 1, day, h) - utcOffsetSeconds(w, place.lon) * 1000;
+  let czaAll = 0;
+  let czaSunlit = 0;
+  let sunlit = 0;
+  let distance = 0;
+  const STEPS = 6;
+  for (let k = 0; k < STEPS; k++) {
+    const pos = solarPosition(startUtc + (5 + 10 * k) * 60_000, place.lat, place.lon);
+    distance += pos.distance / STEPS;
+    if (pos.cza > CZA_MIN) {
+      czaAll += pos.cza / STEPS;
+      czaSunlit += pos.cza;
+      sunlit++;
+    }
+  }
+  const cza = sunlit > 0 ? czaSunlit / sunlit : 0;
+  const toa = distance > 0 ? (SOLAR_CONST * czaAll) / (distance * distance) : 0;
+  const split = directFraction(solarMean, toa);
+
+  const daytime = sunlit > 0;
+  const stability = stabilityClass(daytime, wind10, split.solar, daytime ? -1 : 1);
+  const wind2m = estWindSpeed(wind10, 10, stability, true);
+
+  const shaded = inShade && daytime;
+  const solar = shaded ? 0 : split.solar;
+  const fdir = shaded ? 0 : split.fdir;
+  const r = solveWbgt({ tair, rh, pres, speed2m: wind2m, solar, fdir, cza });
+  const tg = shaded ? Math.max(r.tg, tair) : r.tg;
+  const tnwb = shaded ? Math.max(r.tnwb, r.tpsy) : r.tnwb;
+  return { tair, rh, pres, wind2m, solar, fdir, cza, tg, tnwb, tpsy: r.tpsy, wbgt: 0.1 * tair + 0.2 * tg + 0.7 * tnwb };
 }
 
-/** NIOSH limit (°C WBGT) for a time-weighted metabolic rate in watts. */
+/** NIOSH limit (°C WBGT) for a time-weighted metabolic rate in watts: REL when acclimatised, RAL when not. */
 export function limitFor(metabolicW: number, acclimatised: boolean): number {
   const m = Math.max(metabolicW, 1);
   return acclimatised ? 56.7 - 11.5 * Math.log10(m) : 59.9 - 14.1 * Math.log10(m);
@@ -159,6 +230,12 @@ export function limitFor(metabolicW: number, acclimatised: boolean): number {
 /** Highest time-weighted metabolic rate (W) allowed at a WBGT. Inverse of limitFor. */
 export function allowedMetabolic(wbgt: number, acclimatised: boolean): number {
   return acclimatised ? Math.pow(10, (56.7 - wbgt) / 11.5) : Math.pow(10, (59.9 - wbgt) / 14.1);
+}
+
+/** Time-weighted average metabolic rate (W) of an hour with `workMin` minutes of work and the rest resting. */
+export function timeWeightedMetabolic(workMin: number, workload: Workload): number {
+  const share = clamp(workMin, 0, 60) / 60;
+  return share * METABOLIC_W[workload] + (1 - share) * METABOLIC_W.rest;
 }
 
 /**
@@ -191,11 +268,13 @@ export function bandFor(safeWorkMin: number): Band {
 export const MIN_SCHEDULABLE_MIN = 30;
 /** A block shorter than this is not worth travelling for; 1-hour blocks are used only when nothing longer exists. */
 const MIN_BLOCK_HOURS = 2;
+/** Most work blocks in a day. A third block is used only when two cannot deliver the job. */
+export const MAX_BLOCKS = 3;
+
+const series = (a: unknown): a is number[] => Array.isArray(a) && a.length === 24 && a.every((v) => typeof v === "number" && Number.isFinite(v));
 
 function validDay(w: WeatherDay): boolean {
-  return [w.t, w.rh, w.tw, w.sr, w.ws].every(
-    (a) => Array.isArray(a) && a.length === 24 && a.every((v) => typeof v === "number" && Number.isFinite(v)),
-  );
+  return [w.t, w.rh, w.tw, w.sr, w.ws].every(series) && (w.p === undefined || series(w.p));
 }
 
 interface Candidate {
@@ -211,13 +290,12 @@ function better(a: Candidate, b: Candidate | null, target: number): boolean {
   const bMet = b.productive >= target;
   if (aMet !== bMet) return aMet;
   if (!aMet) {
-    // neither meets the target: most productive first, then shortest day
+    // neither meets the target: most productive first, then fewer blocks, then the shortest day
     if (a.productive !== b.productive) return a.productive > b.productive;
-    if (a.onSite !== b.onSite) return a.onSite < b.onSite;
-    return a.blocks.length < b.blocks.length;
+    if (a.blocks.length !== b.blocks.length) return a.blocks.length < b.blocks.length;
+    return a.onSite < b.onSite;
   }
-  // both meet the target: shortest day on site, then one block over two,
-  // then the cooler hours, then the earlier start
+  // both meet the target: shortest day on site, then fewer blocks, then the cooler hours, then the earlier start
   if (a.onSite !== b.onSite) return a.onSite < b.onSite;
   if (a.blocks.length !== b.blocks.length) return a.blocks.length < b.blocks.length;
   if (Math.abs(a.heat - b.heat) > 1e-6) return a.heat < b.heat;
@@ -226,23 +304,28 @@ function better(a: Candidate, b: Candidate | null, target: number): boolean {
 
 export function buildPlan(input: PlanInput): Plan {
   if (!validDay(input.weather)) throw new Error("Weather day must have 24 finite hourly values per field");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date) || Number.isNaN(Date.parse(`${input.date}T00:00:00Z`))) throw new Error("Plan date must be YYYY-MM-DD");
+  if (!Number.isFinite(input.lat) || !Number.isFinite(input.lon) || Math.abs(input.lat) > 90 || Math.abs(input.lon) > 180) throw new Error("Place must have a latitude and longitude");
   const earliest = clamp(Math.round(input.earliest), 0, 23);
   const latest = clamp(Math.round(input.latest), earliest + 1, 24);
   const usualStart = clamp(Math.round(input.usualStart), 0, 23);
   const usualEnd = clamp(Math.round(input.usualEnd), usualStart + 1, 24);
   const target = clamp(Math.round(input.targetMinutes), 30, 16 * 60);
   const crew = clamp(Math.round(input.crewSize), 1, 5000);
-  const w = input.weather;
+  const place: Place = { lat: input.lat, lon: input.lon, date: input.date };
 
   const hours: HourPlan[] = [];
   for (let h = 0; h < 24; h++) {
-    const c = hourConditions(w, h);
-    const wbgt = estimateWbgt(c.t, c.rh, c.tw, c.sr, input.inShade, c.ws);
+    const e = estimateHour(input.weather, h, place, input.inShade);
+    if (!Number.isFinite(e.wbgt)) throw new Error("Heat stress could not be estimated from this weather");
+    const wbgt = round1(e.wbgt);
     const limitMin = limitMinutes(wbgt, input.workload, input.acclimatised);
     const safeWorkMin = limitMin < 15 ? 0 : limitMin;
     hours.push({
       hour: h,
       wbgt,
+      tg: round1(e.tg),
+      tnwb: round1(e.tnwb),
       safeWorkMin,
       limitMin,
       band: bandFor(safeWorkMin),
@@ -287,23 +370,29 @@ export function buildPlan(input: PlanInput): Plan {
     return { blocks, productive, onSite, heat: onSite ? heat / onSite : 0 };
   };
 
+  // Every schedule of up to `count` blocks, with a real break of at least one hour between blocks.
   let best: Candidate | null = null;
-  for (const a of singles) {
-    const c = score([a]);
-    if (better(c, best, target)) best = c;
-  }
-  for (const a of singles) {
-    for (const b of singles) {
-      if (b.start <= a.end) continue; // need a real break of at least one hour between blocks
-      const c = score([a, b]);
+  const search = (count: number, chosen: Block[], from: number) => {
+    if (chosen.length > 0) {
+      const c = score(chosen);
       if (better(c, best, target)) best = c;
     }
-  }
+    if (chosen.length === count) return;
+    for (let i = from; i < singles.length; i++) {
+      const b = singles[i];
+      if (chosen.length > 0 && b.start <= chosen[chosen.length - 1].end) continue;
+      search(count, [...chosen, b], i + 1);
+    }
+  };
+  search(2, [], 0);
+  // A third block only when one or two cannot deliver the job: every extra block is another trip to site.
+  if (MAX_BLOCKS > 2 && !(best && (best as Candidate).productive >= target)) search(MAX_BLOCKS, [], 0);
+  const chosenPlan = best as Candidate | null;
 
-  const blocks = best ? best.blocks : [];
+  const blocks = chosenPlan ? chosenPlan.blocks : [];
   for (const b of blocks) for (let h = b.start; h < b.end; h++) hours[h].scheduled = true;
-  const productiveMin = best ? best.productive : 0;
-  const onSiteHours = best ? best.onSite : 0;
+  const productiveMin = chosenPlan ? chosenPlan.productive : 0;
+  const onSiteHours = chosenPlan ? chosenPlan.onSite : 0;
 
   let usualUnsafeMin = 0;
   let usualSafeMin = 0;
@@ -316,7 +405,7 @@ export function buildPlan(input: PlanInput): Plan {
   let peakHour = 0;
   for (let h = 1; h < 24; h++) if (hours[h].wbgt > hours[peakHour].wbgt) peakHour = h;
 
-  // Water: 1 cup (≈0.25 L) every 20 min in the heat → 0.75 L/h (NIOSH/OSHA guidance); 0.5 L/h on cool hours.
+  // Water: one cup (about 0.25 L) every 20 minutes in the heat is 0.75 L an hour; 0.5 L an hour on cool hours.
   let litresPerWorker = 0;
   for (const h of hours) if (h.scheduled) litresPerWorker += h.wbgt >= 25 ? 0.75 : 0.5;
 
@@ -335,4 +424,13 @@ export function buildPlan(input: PlanInput): Plan {
     waterLitres: Math.ceil(litresPerWorker * crew),
     crewNeeded: productiveMin >= target || productiveMin === 0 ? crew : Math.ceil((crew * target) / productiveMin),
   };
+}
+
+/** buildPlan for the UI: null instead of an exception when the inputs cannot be used. */
+export function tryBuildPlan(input: PlanInput): Plan | null {
+  try {
+    return buildPlan(input);
+  } catch {
+    return null;
+  }
 }
