@@ -1,0 +1,12 @@
+import { chromium } from "@playwright/test";
+const [,, url, out, w = "1280", h = "900", full = "1"] = process.argv;
+const b = await chromium.launch();
+const p = await b.newPage({ viewport: { width: +w, height: +h } });
+const errs = [];
+p.on("console", (m) => m.type() === "error" && errs.push(m.text()));
+p.on("pageerror", (e) => errs.push("PAGEERROR " + e.message));
+await p.goto(url, { waitUntil: "networkidle", timeout: 90000 });
+await p.waitForTimeout(1500);
+await p.screenshot({ path: out, fullPage: full === "1" });
+console.log("errors:", JSON.stringify(errs.slice(0, 8)));
+await b.close();

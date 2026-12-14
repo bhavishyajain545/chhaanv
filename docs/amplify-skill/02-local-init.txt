@@ -1,0 +1,16 @@
+$ aws amplifygen3 local init --type fullstack
+NOTICE:
+aws amplifygen3 collects anonymous usage data (telemetry) to help improve the product and understand existing issues.
+This includes the command name, duration, exit status, Amplify API operations called, CLI and Python versions,
+OS platform, AWS region, and the location in the CLI's code (module, function, line) where an error occurred.
+It does NOT include your project files, command arguments, or credentials.
+To opt out, use any of the following:
+  - Run: 'aws amplifygen3 telemetry disable'
+  - Set the environment variable AWS_AMPLIFY_TELEMETRY=0
+  - Set "telemetry_enabled" to false in ~\.aws\amplify\telemetry.json
+This notice is shown only once.
+
+Installing @aws-amplifygen3/backend-client-js, @aws-amplifygen3/auth-js, @aws-amplifygen3/postgrest-js, @aws-amplifygen3/db-js...
+Using an AI coding agent? Install the Amplify Gen 3 skill so the agent knows the Gen 3 commands and config:
+  aws agent-toolkit add-skill --skill-name aws-amplify
+{"ok": true, "data": {"app": "chhaanv", "type": "fullstack", "config": "amplify.jsonc (created)", "path": "~\\Downloads\\hackathon-projects\\chhaanv", "client_sdk": "installed @aws-amplifygen3/backend-client-js, @aws-amplifygen3/auth-js, @aws-amplifygen3/postgrest-js, @aws-amplifygen3/db-js", "gitignore": ".gitignore (added /.amplify/)"}, "next_steps": ["Add SQL files to migrations/", "aws amplifygen3 local run", "aws amplifygen3 deploy"]}
