@@ -33,9 +33,9 @@ aws amplifygen3 deploy --env production --profile chhaanv
 
 A first deploy with a new backend can sit in `Queued` for a while as the database is created.
 
-## 4. Repo (Claude, needs your OK to make it public)
+## 4. Repo (YOU, 1 minute)
 
-Create `bhavishyajain545/chhaanv` on GitHub (public, no README), then `git push -u origin main`. Licence: MIT (in the repo).
+At https://github.com/new create `chhaanv` under `bhavishyajain545`: **Public**, no README, no .gitignore, no licence (all three are already in the code). Claude was not allowed to press "Create repository" for you. Then, in the `chhaanv` folder, run `git push -u origin main` (the remote is already set). Licence: MIT.
 
 ## 5. Video (Claude records, YOU upload)
 
